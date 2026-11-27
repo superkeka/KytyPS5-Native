@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
@@ -434,10 +435,13 @@ public:
 				slot = i;
 			}
 		}
-		for (uint32_t i = 0; i < kSlots && slot == kSlots; i++) {
-			if (WaitSeq(m_slot[i].seq, 0.0, m_slot[i].target)) {
-				m_slot[i].seq = 0;
-				slot = i;
+		if (slot == kSlots) {
+			for (const uint32_t i: SlotsByAge()) {
+				if (WaitSeq(m_slot[i].seq, 0.0, m_slot[i].target)) {
+					m_slot[i].seq = 0;
+					slot = i;
+					break;
+				}
 			}
 		}
 		if (slot == kSlots) {
@@ -857,6 +861,13 @@ public:
 		if (const KfdQueue* q = Queue(target); q != nullptr) {
 			return q->Wait(seq, timeout_sec) ? 0 : 1;
 		}
+		// A ring's submissions end in order and its sequence numbers only grow: one known to have ended tells of every
+		// earlier one, with no ioctl. The streamed DCB's slot search asked the kernel about one slot after another,
+		// 65,000 WAIT_CS a second on one thread (a title on the BC-250), most for slots long done.
+		std::atomic<uint64_t>* done = DoneSeq(target);
+		if (done != nullptr && seq != 0 && seq <= done->load(std::memory_order_acquire)) {
+			return 0;
+		}
 		union drm_amdgpu_wait_cs w;
 		std::memset(&w, 0, sizeof(w));
 		struct timespec ts;
@@ -868,7 +879,26 @@ public:
 		w.in.ring    = target.ring;
 		w.in.ctx_id  = m_ctx;
 		const int r  = Ioctl(m_drm_fd, DRM_IOCTL_AMDGPU_WAIT_CS, &w);
+		if (r == 0 && w.out.status == 0 && done != nullptr) {
+			uint64_t known = done->load(std::memory_order_relaxed);
+			while (known < seq && !done->compare_exchange_weak(known, seq, std::memory_order_release, std::memory_order_relaxed)) {
+			}
+		}
 		return r != 0 ? r : (w.out.status == 0 ? 0 : 1);
+	}
+	// The highest sequence of `target`'s ring known to have ended (amdgpu CS rings; nullptr for an out-of-range one).
+	std::atomic<uint64_t>* DoneSeq(RingTarget target) {
+		return target.ip_type < kDoneIps && target.ring < kDoneRings ? &m_done_seq[target.ip_type][target.ring] : nullptr;
+	}
+	// The slots outside `taken` in the order they were last submitted, oldest first: the oldest is the likeliest to
+	// have ended, and once it has, the done-sequence answers for the others of its ring.
+	std::array<uint32_t, kSlots> SlotsByAge() const {
+		std::array<uint32_t, kSlots> by_age {};
+		for (uint32_t i = 0; i < kSlots; i++) {
+			by_age[i] = i;
+		}
+		std::sort(by_age.begin(), by_age.end(), [this](uint32_t a, uint32_t b) { return m_slot[a].order < m_slot[b].order; });
+		return by_age;
 	}
 	// The watchdog's look at a submission: WaitSeqStatus without waiting.
 	int PollSeq(uint64_t seq, RingTarget target = {}) { return WaitSeqStatus(seq, 0.0, target); }
@@ -1234,7 +1264,7 @@ private:
 				return i;
 			}
 		}
-		for (uint32_t i = 0; i < kSlots; i++) {
+		for (const uint32_t i: SlotsByAge()) {
 			if (!taken[i] && WaitSeq(m_slot[i].seq, 0.0, m_slot[i].target)) {
 				m_slot[i].seq = 0;
 				return i;
@@ -1280,6 +1310,8 @@ private:
 	std::vector<uint32_t> m_part_guard;   // SetGfxPartGuard
 	uint64_t m_slot_order = 0;
 	SlotUse  m_slot[kSlots];
+	static constexpr uint32_t kDoneIps = 4, kDoneRings = 8;
+	std::atomic<uint64_t> m_done_seq[kDoneIps][kDoneRings] {}; // DoneSeq
 	uint32_t m_compute_rings = 0; // bitmask from AMDGPU_INFO_HW_IP_INFO
 	uint32_t m_gfx_rings     = 1; // the same for the graphics rings
 	std::vector<uint32_t> m_gds_handles; // GDS, GWS and OA buffers listed in every submission
