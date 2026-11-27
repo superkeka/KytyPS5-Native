@@ -10,6 +10,8 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 
+#include <vector>
+
 namespace Libs::LibKernel::EventFlag {
 
 LIB_NAME("libkernel", "libkernel");
@@ -42,13 +44,46 @@ public:
 private:
 	enum class Status { Set, Canceled, Deleted };
 
-	Common::Mutex   m_mutex;
-	Common::CondVar m_cond_var;
-	Status          m_status          = Status::Set;
-	int             m_waiting_threads = 0;
-	std::string     m_name;
-	bool            m_single_thread = false;
-	uint64_t        m_bits          = 0;
+	// A thread in Wait, on its own stack, in m_waiters while it sleeps. Set wakes only the waiters whose condition the
+	// new bits meet, in the order they came, and hands each its result there: the bits as they were when it was
+	// released, its clear mode applied before the next waiter is looked at (as the console's kernel does). Waking every
+	// waiter on every Set had a title's eight job threads, each waiting for its own bits, wake some 12,000 times a
+	// second each to find nothing, about six of the BC-250's twelve hardware threads (a title, 2026-11-27).
+	struct Waiter {
+		uint64_t        bits;
+		WaitMode        wait_mode;
+		ClearMode       clear_mode;
+		Common::CondVar cond_var;
+		bool            released = false;
+		uint64_t        result   = 0;
+	};
+
+	static bool Met(uint64_t bits, WaitMode wait_mode, uint64_t value) {
+		return (wait_mode == WaitMode::And && (value & bits) == bits) || (wait_mode == WaitMode::Or && (value & bits) != 0);
+	}
+
+	void ApplyClear(ClearMode clear_mode, uint64_t bits) {
+		switch (clear_mode) {
+			case ClearMode::All: m_bits = 0; break;
+			case ClearMode::Bits: m_bits &= ~bits; break;
+			case ClearMode::None: break;
+		}
+	}
+
+	// Under m_mutex: every waiter wakes (a cancel, a delete) and finds the status.
+	void WakeAll() {
+		for (auto* w: m_waiters) {
+			w->cond_var.Signal();
+		}
+	}
+
+	Common::Mutex        m_mutex;
+	std::vector<Waiter*> m_waiters;
+	Status               m_status          = Status::Set;
+	int                  m_waiting_threads = 0;
+	std::string          m_name;
+	bool                 m_single_thread = false;
+	uint64_t             m_bits          = 0;
 };
 
 namespace {
@@ -90,7 +125,7 @@ KernelEventFlagPrivate::~KernelEventFlagPrivate() {
 
 	m_status = Status::Deleted;
 
-	m_cond_var.SignalAll();
+	WakeAll();
 
 	while (m_waiting_threads > 0) {
 		m_mutex.Unlock();
@@ -124,8 +159,7 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 		return Result::AlreadyWaiting;
 	}
 
-	while (!((wait_mode == WaitMode::And && (m_bits & bits) == bits) ||
-	         (wait_mode == WaitMode::Or && (m_bits & bits) != 0))) {
+	while (!Met(bits, wait_mode, m_bits)) {
 		if ((elapsed >= micros && !infinitely)) {
 			if (result != nullptr) {
 				*result = m_bits;
@@ -134,17 +168,29 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 			return Result::TimedOut;
 		}
 
+		Waiter waiter {bits, wait_mode, clear_mode, {}};
+		m_waiters.push_back(&waiter);
 		m_waiting_threads++;
 
 		if (infinitely) {
-			m_cond_var.Wait(&m_mutex);
+			waiter.cond_var.Wait(&m_mutex);
 		} else {
-			m_cond_var.WaitFor(&m_mutex, micros - elapsed);
+			waiter.cond_var.WaitFor(&m_mutex, micros - elapsed);
 		}
 
 		m_waiting_threads--;
+		std::erase(m_waiters, &waiter);
 
 		elapsed = static_cast<uint32_t>(t.GetTimeS() * 1000000.0);
+
+		// Released by Set: its bits are what they were then, and its clear mode is applied already.
+		if (waiter.released) {
+			if (result != nullptr) {
+				*result = waiter.result;
+			}
+			update_timeout();
+			return Result::Ok;
+		}
 
 		switch (m_status) {
 			case Status::Canceled:
@@ -168,11 +214,7 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
 	}
 	update_timeout();
 
-	switch (clear_mode) {
-		case ClearMode::All: m_bits = 0; break;
-		case ClearMode::Bits: m_bits &= ~bits; break;
-		case ClearMode::None: break;
-	}
+	ApplyClear(clear_mode, bits);
 
 	return Result::Ok;
 }
@@ -190,7 +232,19 @@ void KernelEventFlagPrivate::Set(uint64_t bits) {
 
 	m_bits |= bits;
 
-	m_cond_var.SignalAll();
+	// Only the waiters this releases, in the order they came; each one's clear mode before the next is looked at.
+	for (auto it = m_waiters.begin(); it != m_waiters.end();) {
+		Waiter* w = *it;
+		if (!Met(w->bits, w->wait_mode, m_bits)) {
+			++it;
+			continue;
+		}
+		w->released = true;
+		w->result   = m_bits;
+		ApplyClear(w->clear_mode, w->bits);
+		w->cond_var.Signal();
+		it = m_waiters.erase(it);
+	}
 }
 
 void KernelEventFlagPrivate::Clear(uint64_t bits) {
@@ -225,7 +279,7 @@ void KernelEventFlagPrivate::Cancel(uint64_t bits, int* num_waiting_threads) {
 	m_status = Status::Canceled;
 	m_bits   = bits;
 
-	m_cond_var.SignalAll();
+	WakeAll();
 
 	while (m_waiting_threads > 0) {
 		m_mutex.Unlock();
