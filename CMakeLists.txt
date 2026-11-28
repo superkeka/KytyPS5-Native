@@ -535,6 +535,14 @@ add_executable(ngs2_sampler_tests EXCLUDE_FROM_ALL
 target_link_libraries(ngs2_sampler_tests common fmt::fmt LibAtrac9)
 target_include_directories(ngs2_sampler_tests PRIVATE ${inc_headers})
 
+add_executable(acm_conv_reverb_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/AcmConvReverbTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/acm.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp"
+)
+target_link_libraries(acm_conv_reverb_tests common fmt::fmt)
+target_include_directories(acm_conv_reverb_tests PRIVATE ${inc_headers})
+
 add_executable(ajm_resample_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/AjmResampleTests.cpp"
 	"${KYTY_SOURCE_DIR}/loader/timer.cpp"
