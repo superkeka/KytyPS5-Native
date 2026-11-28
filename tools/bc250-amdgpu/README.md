@@ -116,6 +116,9 @@ PS5's own system turns it on before Linux starts.
 
 ## Companion pieces
 
+- `tools/bc250-gpu-driver`: a Decky plugin that switches per boot between the stock driver and this
+  patched one from Game Mode (next boot only or every boot), with automatic fallback to the stock driver
+  after a hang, a kernel update or a driver that does not come up.
 - `tools/bc250-lodhw/kyty-lodhw`: the root helper. Op 14 invalidates the KFD VMIDs' TLBs (invalidation
   engine 16) after Kyty's GEM_VA changes, as the PS5 kernel does.
 - `tools/bc250-native-probe/kfd_probe.c avremap` with `KFD_PROBE_KFDFLUSH=map`: 200 remaps under gfx load.
