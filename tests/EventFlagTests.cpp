@@ -14,6 +14,7 @@
 namespace {
 
 namespace EventFlag = Libs::LibKernel::EventFlag;
+using Libs::LibKernel::KERNEL_ERROR_EACCES;
 using Libs::LibKernel::KERNEL_ERROR_ECANCELED;
 using Libs::LibKernel::KERNEL_ERROR_ETIMEDOUT;
 
@@ -169,6 +170,156 @@ void TestOthersBitsDoNotWake() {
 	EventFlag::KernelDeleteEventFlag(ef);
 }
 
+// A timed wait that a Set releases returns OK with the time it had left.
+void TestTimedWaitReleased() {
+	auto        ef     = Make(0);
+	uint32_t    micros = 2000000;
+	int         ret    = -1;
+	std::thread t([&] { ret = EventFlag::KernelWaitEventFlag(ef, 4, kOr | kClearBits, nullptr, &micros); });
+	Settle();
+	EventFlag::KernelSetEventFlag(ef, 4);
+	t.join();
+	Check(ret == OK, "a released timed wait returns OK");
+	Check(micros > 0 && micros < 2000000, "a released timed wait has time left");
+	EventFlag::KernelDeleteEventFlag(ef);
+}
+
+// Deleting a flag releases its waiters with EACCES.
+void TestDeleteReleasesWaiters() {
+	auto             ef = Make(0);
+	std::atomic<int> deleted {0};
+	std::vector<std::thread> threads;
+	for (int i = 0; i < 3; i++) {
+		threads.emplace_back([&] {
+			if (EventFlag::KernelWaitEventFlag(ef, 1, kOr, nullptr, nullptr) == KERNEL_ERROR_EACCES) {
+				deleted++;
+			}
+		});
+	}
+	Settle();
+	EventFlag::KernelDeleteEventFlag(ef);
+	for (auto& t: threads) {
+		t.join();
+	}
+	Check(deleted.load() == 3, "delete releases every waiter");
+}
+
+double Seconds(std::chrono::steady_clock::time_point start) {
+	return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+// Two threads pass a token back and forth 20,000 times: no hand-off is lost or waits out a poll slice.
+void TestPingPong() {
+	auto             ef = Make(0);
+	constexpr int    rounds = 20000;
+	const auto       start  = std::chrono::steady_clock::now();
+	std::thread      t([&] {
+        for (int i = 0; i < rounds; i++) {
+            Check(EventFlag::KernelWaitEventFlag(ef, 1, kOr | kClearBits, nullptr, nullptr) == OK, "ping wait");
+            EventFlag::KernelSetEventFlag(ef, 2);
+        }
+    });
+	for (int i = 0; i < rounds; i++) {
+		EventFlag::KernelSetEventFlag(ef, 1);
+		Check(EventFlag::KernelWaitEventFlag(ef, 2, kOr | kClearBits, nullptr, nullptr) == OK, "pong wait");
+	}
+	t.join();
+	const double s = Seconds(start);
+	std::printf("EventFlagTests: %d round trips in %.3f s\n", rounds, s);
+	Check(s < 5.0, "round trips do not wait out poll slices");
+	EventFlag::KernelDeleteEventFlag(ef);
+}
+
+// A job system's fork and join: eight workers each wait for their own bit and clear it, do a little, and set their
+// done bit; the main thread sets all eight and waits for all eight done bits, 5,000 times.
+void TestForkJoin() {
+	auto             jobs = Make(0);
+	auto             done = Make(0);
+	constexpr int    workers = 8;
+	constexpr int    rounds  = 5000;
+	std::atomic<int> work {0};
+	std::vector<std::thread> threads;
+	for (int w = 0; w < workers; w++) {
+		threads.emplace_back([&, w] {
+			for (int i = 0; i < rounds; i++) {
+				uint64_t result = 0;
+				Check(EventFlag::KernelWaitEventFlag(jobs, 1ull << w, kOr | kClearBits, &result, nullptr) == OK, "job wait");
+				Check((result & (1ull << w)) != 0, "a job wait's result holds its bit");
+				work.fetch_add(1, std::memory_order_relaxed);
+				EventFlag::KernelSetEventFlag(done, 1ull << w);
+			}
+		});
+	}
+	const auto     start = std::chrono::steady_clock::now();
+	const uint64_t all   = (1ull << workers) - 1;
+	for (int i = 0; i < rounds; i++) {
+		EventFlag::KernelSetEventFlag(jobs, all);
+		uint64_t result = 0;
+		Check(EventFlag::KernelWaitEventFlag(done, all, kAnd | kClearAll, &result, nullptr) == OK, "join wait");
+		Check(result == all, "the join sees every done bit");
+		Check(work.load() == (i + 1) * workers, "every worker ran once per round");
+	}
+	for (auto& t: threads) {
+		t.join();
+	}
+	const double s = Seconds(start);
+	std::printf("EventFlagTests: %d fork-joins of %d workers in %.3f s\n", rounds, workers, s);
+	Check(s < 20.0, "fork-joins do not wait out poll slices");
+	EventFlag::KernelDeleteEventFlag(jobs);
+	EventFlag::KernelDeleteEventFlag(done);
+}
+
+// Many threads set and wait with clears at once: each Set of a bit is taken by exactly one waiter.
+void TestNoBitLostOrDoubled() {
+	auto             ef = Make(0);
+	constexpr int    producers = 4;
+	constexpr int    consumers = 4;
+	constexpr int    each      = 20000;
+	std::atomic<int> taken {0};
+	std::atomic<int> outstanding {0};
+	std::vector<std::thread> threads;
+	for (int c = 0; c < consumers; c++) {
+		threads.emplace_back([&] {
+			for (;;) {
+				uint32_t micros = 200000;
+				const int ret   = EventFlag::KernelWaitEventFlag(ef, 1, kOr | kClearAll, nullptr, &micros);
+				if (ret == KERNEL_ERROR_ETIMEDOUT) {
+					return;
+				}
+				Check(ret == OK, "consumer wait");
+				taken++;
+				outstanding--;
+			}
+		});
+	}
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+	for (int p = 0; p < producers; p++) {
+		threads.emplace_back([&] {
+			for (int i = 0; i < each; i++) {
+				// One bit at a time: set it again only once it was taken.
+				while (outstanding.load() != 0) {
+					if (std::chrono::steady_clock::now() > deadline) {
+						return;
+					}
+					std::this_thread::yield();
+				}
+				int expected = 0;
+				if (outstanding.compare_exchange_strong(expected, 1)) {
+					EventFlag::KernelSetEventFlag(ef, 1);
+				} else {
+					i--;
+				}
+			}
+		});
+	}
+	for (auto& t: threads) {
+		t.join();
+	}
+	std::printf("EventFlagTests: %d bits set, %d taken\n", producers * each, taken.load());
+	Check(taken.load() == producers * each, "each set bit is taken once");
+	EventFlag::KernelDeleteEventFlag(ef);
+}
+
 } // namespace
 
 int main() {
@@ -177,6 +328,11 @@ int main() {
 	TestClearOnReleaseHandsOff();
 	TestAndWaitsForAll();
 	TestTimeoutAndCancel();
+	TestTimedWaitReleased();
+	TestDeleteReleasesWaiters();
+	TestPingPong();
+	TestForkJoin();
+	TestNoBitLostOrDoubled();
 	std::printf("EventFlagTests: all passed\n");
 	return 0;
 }
