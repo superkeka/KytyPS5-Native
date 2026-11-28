@@ -20,6 +20,7 @@
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
+#include "graphics/presentation/vrr.h"
 #include "graphics/presentation/window/directPresent.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
@@ -34,6 +35,7 @@
 #include <atomic>
 #include <chrono>
 #include <fmt/format.h>
+#include <limits>
 #include <list>
 #include <mutex>
 #include <span>
@@ -229,6 +231,7 @@ struct VideoOutConfig {
 	float                               gamma       = 1.0f;
 	uint64_t                            pre_vblanks = 0;
 	uint64_t                            flip_vblank = 0; // vblank_status.count at the last flip.
+	double                              vrr_flip_time = 0; // VRR: monotonic seconds of the last flip shown
 	VideoOutFlipStatus                  flip_status;
 	uint64_t                            current_flip_id = 0; // the request that put flip_status.currentBuffer on screen
 	// That request's source and, for an EOP flip reserved by SubmitEopFlip, the order in which its
@@ -267,7 +270,8 @@ public:
 	// `on_gpu_thread`: the caller is the GPU thread, which alone moves CPU flips into m_requests, so
 	// a port full of CPU flips with nothing in m_requests can never drain there.
 	void WaitForSubmitSlot(VideoOutConfig& cfg, bool on_gpu_thread);
-	bool Flip();
+	// `vrr`: the vblank at monotonic second `now` is a VRR one (Vrr::Active), whose flips are due by time.
+	bool Flip(bool vrr = false, double now = 0);
 	void GetFlipStatus(VideoOutConfig& cfg, VideoOutFlipStatus& out);
 	bool     IsSafeForRendering(VideoOutConfig& cfg, int index, uint64_t before, uint64_t eop_mark);
 	// The reserved, not yet submitted EOP flip whose interrupt context is `ctx`; it then gets the
@@ -292,6 +296,17 @@ public:
 		Common::LockGuard lock(m_mutex);
 		return m_direct == nullptr || m_direct_off;
 	}
+	// VRR: when Flip may show the first group it can show (the due time of its first port's next flip),
+	// or infinity when no group can be shown. `serial` gets the count of the queue's changes for
+	// VrrWait, `pending` whether any flip is pending at all.
+	double VrrShowableAt(const Vrr::Timing& timing, uint64_t& serial, bool& pending);
+	// Waits until the queue changed after `serial` or monotonic second `until`.
+	void     VrrWait(uint64_t serial, double until);
+	uint64_t VrrSerial() {
+		Common::LockGuard lock(m_mutex);
+		return m_vrr_serial;
+	}
+
 	// The PS5 kernel's queueing of a flip to the display: a reserved request whose buffer is a
 	// directly shown display buffer goes to the display now (at the EOP interrupt or the CPU submit),
 	// with no GPU work. False, and nothing changed, when the request takes the Vulkan path.
@@ -332,6 +347,15 @@ private:
 		double   direct_deadline; // the watchdog's limit for its CompleteNotify
 	};
 	void SignalDoneLocked();
+	// A change that may let Flip show a group: wakes a VrrWait.
+	void VrrChangedLocked() {
+		m_vrr_serial++;
+		if (m_vrr_waiting) {
+			m_vrr_cond.SignalAll();
+		}
+	}
+	// The first group Flip can show (0: none); see Flip.
+	uint64_t ShowableGroupLocked() const;
 	// Whether a pending request of the buffer holds it (IsSafeForRendering).
 	static bool HoldsBuffer(const Request& r, uint64_t before, uint64_t eop_mark);
 	// Whether a request of r's port older than r and outside r's group is still pending.
@@ -364,6 +388,9 @@ private:
 	bool                 m_gpu_waiting     = false;
 	uint64_t             m_next_request_id = 1;
 	uint64_t             m_eop_order       = 0;
+	Common::CondVar      m_vrr_cond;
+	uint64_t             m_vrr_serial  = 0;
+	bool                 m_vrr_waiting = false;
 
 	struct DirectToken {
 		VideoOutConfig* cfg;
@@ -394,6 +421,7 @@ public:
 	      m_flip_queue(presenter, width, height) {
 		EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 		RegisterDirectCallbacks();
+		Vrr::Start();
 		m_present_thread = std::jthread([this](std::stop_token token) { PresentThread(token); });
 	}
 	~Impl();
@@ -414,6 +442,9 @@ public:
 	void VblankBegin();
 	void VblankEnd();
 	void PresentThread(std::stop_token token);
+	// VRR: waits for the vblank after one at monotonic second `last_vblank` (Vrr::NextVblank) and
+	// returns its time; `for_flip` tells whether it comes for a flip rather than one period after the last.
+	double VrrWaitForVblank(std::stop_token& token, double last_vblank, bool& for_flip);
 
 	const uint32_t width; // The output size of every port.
 	const uint32_t height;
@@ -447,6 +478,7 @@ private:
 	std::shared_ptr<OverlayCopy> m_overlay_copy         = std::make_shared<OverlayCopy>();
 	uint64_t                     m_overlay_ready_serial = 0;
 	uint64_t                     m_overlay_shown_serial = 0;
+	uint64_t                     m_vrr_skip_serial      = ~uint64_t {0}; // see VrrWaitForVblank
 	std::jthread             m_present_thread;
 };
 
@@ -656,6 +688,18 @@ static bool IsFlipDueLocked(const VideoOutConfig& cfg) {
 	const auto interval = static_cast<uint64_t>(cfg.flip_rate) + 1;
 
 	return interval <= 1 || cfg.vblank_status.count - cfg.flip_vblank >= interval;
+}
+
+// The timing of VRR vblanks now: the output mode's period and the display's highest refresh.
+static Vrr::Timing VrrTimingNow() {
+	return Vrr::MakeTiming(Config::GetVblankFrequency(), Vrr::DisplayHz());
+}
+
+// With VRR the flip rate counts time, not vblanks, which then come with the frames
+// (Vrr::FlipDue). A tenth of a millisecond of slack covers the clock reads between the vblank thread's
+// wait and this check.
+static bool IsFlipDueLocked(const VideoOutConfig& cfg, double now, const Vrr::Timing& timing) {
+	return now + 1e-4 >= Vrr::FlipDue(cfg.vrr_flip_time, cfg.flip_rate, timing);
 }
 
 static bool IsValidBufferIndex(int index) {
@@ -1089,12 +1133,65 @@ void VideoOutDriver::Impl::VblankEnd() {
 	}
 }
 
+static double DirectNow();
+
+double VideoOutDriver::Impl::VrrWaitForVblank(std::stop_token& token, double last_vblank, bool& for_flip) {
+	const auto timing = VrrTimingNow();
+	// A flip the last vblank came for but did not show (its port closed meanwhile) waits for the next
+	// change of the queue, so the vblanks do not follow it every millisecond.
+	for (;;) {
+		uint64_t     serial  = 0;
+		bool         pending = false;
+		double       due     = m_flip_queue.VrrShowableAt(timing, serial, pending);
+		if (serial == m_vrr_skip_serial) {
+			due = std::numeric_limits<double>::infinity();
+		}
+		const double next = Vrr::NextVblank(last_vblank, due, pending, timing);
+		const double now  = DirectNow();
+		if (now >= next || token.stop_requested()) {
+			for_flip = due <= next;
+			return now;
+		}
+		m_flip_queue.VrrWait(serial, next);
+	}
+}
+
 void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	using Clock       = std::chrono::steady_clock;
 	const auto period = Clock::duration(std::chrono::seconds(1)) / Config::GetVblankFrequency();
 
 	std::chrono::nanoseconds total_wait {};
+	bool                     vrr             = false;
+	double                   vrr_last_vblank = 0;
 	while (!token.stop_requested()) {
+		// VRR (Vrr::Active): the vblank comes when a flip is ready and due, or one period after the
+		// last (longer while a flip is pending, up to the display's lowest refresh).
+		if (const bool vrr_now = Vrr::Active(); vrr_now != vrr) {
+			vrr             = vrr_now;
+			total_wait      = {};
+			vrr_last_vblank = DirectNow();
+			std::fprintf(stderr, "video out: vblanks %s\n",
+			             vrr ? "follow the flips (VRR)" : "at a fixed rate");
+		}
+		if (vrr) {
+			bool         for_flip = false;
+			const double now      = VrrWaitForVblank(token, vrr_last_vblank, for_flip);
+			if (token.stop_requested()) {
+				break;
+			}
+			vrr_last_vblank = now;
+			VblankBegin();
+			bool presented = m_flip_queue.Flip(true, now);
+			m_vrr_skip_serial = for_flip && !presented ? m_flip_queue.VrrSerial() : ~uint64_t {0};
+			if (!presented && m_presenter.NeedsSystemOverlayRefresh() && OverlayFrameReady()) {
+				if (!m_presenter.PresentLastFrame()) {
+					m_presenter.Present(m_presenter.PrepareBlankFrame(width, height, true));
+				}
+			}
+			VblankEnd();
+			MaintainDirect();
+			continue;
+		}
 		const auto sleep_begin = Clock::now();
 		if (total_wait.count() > 0) {
 			Common::Thread::SleepNano(static_cast<uint64_t>(total_wait.count()));
@@ -1343,6 +1440,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t f
 
 	pending.push_back(r);
 	request_id = r.id;
+	VrrChangedLocked();
 	if (LogFlips()) {
 		std::fprintf(stderr, "flip [%.2f] %" PRIu64 ": reserved buffer %d from the %s (pending %d, current %d)\n", FlipLogMs(), r.id, index,
 		     source == FlipRequestSource::GpuEop ? "GPU" : "CPU", cfg.flip_status.flipPendingNum + 1,
@@ -1548,6 +1646,7 @@ void FlipQueue::Complete(uint64_t request_id) {
 	                            [request_id](const auto& r) { return r.id == request_id; });
 	if (request != m_requests.end()) {
 		request->state = RequestState::Ready;
+		VrrChangedLocked();
 		m_mutex.Unlock();
 		return;
 	}
@@ -1579,6 +1678,7 @@ void FlipQueue::WaitForSubmitSlot(VideoOutConfig& cfg, bool on_gpu_thread) {
 
 void FlipQueue::SignalDoneLocked() {
 	m_done_cond_var.SignalAll();
+	VrrChangedLocked();
 	// A stalled GPU cannot drain and shut down without re-checking under m_mutex, so it is alive here.
 	if (m_gpu_waiting) {
 		m_gpu_waiting = false;
@@ -1713,18 +1813,14 @@ bool FlipQueue::OlderPendingOnPort(const Request& r) const {
 	       std::any_of(m_cpu_requests.begin(), m_cpu_requests.end(), older);
 }
 
-bool FlipQueue::Flip() {
-	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
-
-	m_mutex.Lock();
-	// The first group that can be shown: every request of it is ready (none still on the CPU side),
-	// and no older flip of any of its ports is pending outside it, so each port shows its flips in
-	// request order. A group that is not ready holds back only its own ports: an EOP flip reserved
-	// when its command buffer was written (SubmitEopFlip) stays Reserved for the frame's whole GPU
-	// time, and the other ports' flips do not wait for it.
-	// A direct request is not Kyty's to present (TryDirect sent it or will), but it still holds back
-	// the newer flips of its port until the display completed it (OlderPendingOnPort).
-	uint64_t group = 0;
+// The first group that can be shown: every request of it is ready (none still on the CPU side), and no
+// older flip of any of its ports is pending outside it, so each port shows its flips in request order.
+// A group that is not ready holds back only its own ports: an EOP flip reserved when its command buffer
+// was written (SubmitEopFlip) stays Reserved for the frame's whole GPU time, and the other ports' flips
+// do not wait for it.
+// A direct request is not Kyty's to present (TryDirect sent it or will), but it still holds back the
+// newer flips of its port until the display completed it (OlderPendingOnPort).
+uint64_t FlipQueue::ShowableGroupLocked() const {
 	for (const auto& owner: m_requests) {
 		if (owner.group != owner.id || owner.direct) {
 			continue;
@@ -1737,9 +1833,43 @@ bool FlipQueue::Flip() {
 		    })) {
 			continue;
 		}
-		group = candidate;
-		break;
+		return candidate;
 	}
+	return 0;
+}
+
+double FlipQueue::VrrShowableAt(const Vrr::Timing& timing, uint64_t& serial, bool& pending) {
+	VideoOutConfig* cfg = nullptr;
+	{
+		Common::LockGuard lock(m_mutex);
+		serial               = m_vrr_serial;
+		pending              = !m_requests.empty() || !m_cpu_requests.empty();
+		const uint64_t group = ShowableGroupLocked();
+		const auto     owner = std::find_if(m_requests.begin(), m_requests.end(), [group](const auto& r) { return r.id == group; });
+		if (group == 0 || owner == m_requests.end()) {
+			return std::numeric_limits<double>::infinity();
+		}
+		cfg = owner->cfg;
+	}
+	// Ports are members of the driver, so the port outlives the request; Flip checks it again.
+	Common::LockGuard lock(cfg->mutex);
+	return Vrr::FlipDue(cfg->vrr_flip_time, cfg->flip_rate, timing);
+}
+
+void FlipQueue::VrrWait(uint64_t serial, double until) {
+	Common::LockGuard lock(m_mutex);
+	m_vrr_waiting = true;
+	for (double now = DirectNow(); m_vrr_serial == serial && now < until; now = DirectNow()) {
+		(void)m_vrr_cond.WaitFor(&m_mutex, static_cast<uint32_t>(std::min((until - now) * 1e6 + 1.0, 1e6)));
+	}
+	m_vrr_waiting = false;
+}
+
+bool FlipQueue::Flip(bool vrr, double now) {
+	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
+
+	m_mutex.Lock();
+	const uint64_t group = ShowableGroupLocked();
 	if (group == 0) {
 		m_mutex.Unlock();
 		return false;
@@ -1760,7 +1890,8 @@ bool FlipQueue::Flip() {
 	// stay valid.
 	std::sort(requests.begin(), requests.begin() + count,
 	          [](const auto& a, const auto& b) { return a.cfg->bus < b.cfg->bus; });
-	bool due = true;
+	bool       due    = true;
+	const auto timing = vrr ? VrrTimingNow() : Vrr::Timing {};
 	std::array<Graphics::Presenter::Layer, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> layers {};
 	size_t                      layer_count = 0;
 	Graphics::Presenter::Frame* hidden      = nullptr; // The main port behind the headset image.
@@ -1769,7 +1900,7 @@ bool FlipQueue::Flip() {
 		Common::LockGuard lock(r.cfg->mutex);
 		due &= r.cfg->generation == r.generation;
 		if (r.id == group) {
-			due &= IsFlipDueLocked(*r.cfg);
+			due &= vrr ? IsFlipDueLocked(*r.cfg, now, timing) : IsFlipDueLocked(*r.cfg);
 		}
 		if (r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN &&
 		    g_headset_mirror.load(std::memory_order_relaxed)) {
@@ -1808,6 +1939,9 @@ bool FlipQueue::Flip() {
 		auto&     r        = *it;
 		const int previous = r.cfg->flip_status.currentBuffer;
 		r.cfg->flip_vblank = r.cfg->vblank_status.count;
+		if (vrr) {
+			r.cfg->vrr_flip_time = now;
+		}
 		r.cfg->flip_status.count++;
 		r.cfg->flip_status.processTime              = LibKernel::KernelGetProcessTime();
 		r.cfg->flip_status.processTimeCounter       = LibKernel::KernelGetProcessTimeCounter();
@@ -3214,6 +3348,8 @@ KYTY_SYSV_ABI int VideoOutVrrPegToFixedRate(int handle, uint64_t arg1, uint64_t 
 		     "\t arg2   = 0x%016" PRIx64 "\n",
 		     handle, arg1, arg2);
 	}
+	// Fixed-rate vblanks until the title unpegs (Vrr::Active).
+	Vrr::SetPegged(true);
 
 	return OK;
 }
@@ -3225,6 +3361,7 @@ KYTY_SYSV_ABI int VideoOutVrrUnpegFromFixedRate(int handle) {
 	if (!logged.exchange(true, std::memory_order_relaxed)) {
 		LOGF("\t handle = %d\n", handle);
 	}
+	Vrr::SetPegged(false);
 
 	return OK;
 }

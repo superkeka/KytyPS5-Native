@@ -4,6 +4,7 @@
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/presentation/vrr.h"
 #include "imgui.h"
 #include "kernel/memory.h"
 
@@ -551,8 +552,9 @@ void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
 		Row("Guest output", shown.guest_width != 0
 		                        ? Fmt("%ux%u", shown.guest_width, shown.guest_height)
 		                        : std::string("n/a"));
-		Row("Window", Fmt("%ux%u  %s  %u Hz", extent.width, extent.height,
-		                  PresentModeName(Config::GetPresentMode()), Config::GetVblankFrequency()));
+		Row("Window", Fmt("%ux%u  %s  %u Hz%s", extent.width, extent.height,
+		                  PresentModeName(Config::GetPresentMode()), Config::GetVblankFrequency(),
+		                  VideoOut::Vrr::Active() ? " VRR" : ""));
 		Row("Flips", Fmt("%.0f/s requested", Rate(shown, Counter::FlipsRequested)));
 		const auto rejected = Rate(shown, Counter::FlipsRejected);
 		Row("Flip queue full", Fmt("%.0f/s", rejected), rejected > 0.0 ? BAD : GOOD);
