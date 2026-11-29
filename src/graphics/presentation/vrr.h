@@ -50,8 +50,10 @@ inline double NextVblank(double last_vblank, double flip_due, bool flip_pending,
 
 // Whether flips are timed for VRR now. KYTY_VRR=1 turns it on, KYTY_VRR=0 off; otherwise it is on while
 // gamescope reports VRR in use on its display (GAMESCOPE_VRR_FEEDBACK on the root window, read once a
-// second). A title that pegs the output to a fixed rate (sceVideoOutVrrPegToFixedRate) gets the fixed
-// rate until it unpegs.
+// second, and followed as it changes). gamescope's root window is the one of KYTYPS5_ROOT_DISPLAY when
+// set, otherwise of $DISPLAY, or of :0 when $DISPLAY (the game Xwayland) has no gamescope state. A
+// title that pegs the output to a fixed rate (sceVideoOutVrrPegToFixedRate) gets the fixed rate until
+// it unpegs.
 [[nodiscard]] bool Active();
 // The display's refresh rate as gamescope reports it (GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK), its
 // highest under VRR; 0 when not known.

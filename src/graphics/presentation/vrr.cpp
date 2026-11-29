@@ -6,9 +6,12 @@
 #include <mutex>
 
 #if defined(KYTY_DIRECT_PRESENT) && KYTY_DIRECT_PRESENT
+#include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <string>
 #include <thread>
+#include <vector>
 #include <xcb/xcb.h>
 #endif
 
@@ -60,45 +63,121 @@ bool Cardinal(xcb_connection_t* conn, xcb_window_t root, xcb_atom_t atom, uint32
 	return ok;
 }
 
-// On a connection of its own (xcb is thread-safe; SDL's Xlib display stays the window's).
+// gamescope's root window on one X display, on a connection of its own (xcb is thread-safe; SDL's Xlib
+// display stays the window's).
+struct Root {
+	xcb_connection_t* conn     = nullptr;
+	xcb_window_t      root     = 0;
+	xcb_atom_t        feedback = XCB_ATOM_NONE;
+	xcb_atom_t        refresh  = XCB_ATOM_NONE;
+	std::string       name;
+
+	bool Connect(const std::string& display) {
+		conn = xcb_connect(display.c_str(), nullptr);
+		if (xcb_connection_has_error(conn) != 0) {
+			Close();
+			return false;
+		}
+		const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(conn)).data;
+		if (screen == nullptr) {
+			Close();
+			return false;
+		}
+		root     = screen->root;
+		feedback = Atom(conn, "GAMESCOPE_VRR_FEEDBACK");
+		refresh  = Atom(conn, "GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK");
+		name     = display;
+		return true;
+	}
+	void Close() {
+		if (conn != nullptr) {
+			xcb_disconnect(conn);
+		}
+		conn = nullptr;
+	}
+	// gamescope keeps its state on this root window.
+	bool HasState() {
+		uint32_t value = 0;
+		return Cardinal(conn, root, refresh, &value) || Cardinal(conn, root, feedback, &value);
+	}
+};
+
+// Where gamescope keeps its state: KYTYPS5_ROOT_DISPLAY (the launcher's name for gamescope's root
+// Xwayland) when set; otherwise $DISPLAY, or :0 when $DISPLAY's root has none of it (a title on the
+// game Xwayland of gamescope, whose state is on its first one). Empty: no X display at all.
+Root FindRoot() {
+	std::vector<std::string> names;
+	if (const char* forced = std::getenv("KYTYPS5_ROOT_DISPLAY"); forced != nullptr && forced[0] != '\0') {
+		names.emplace_back(forced);
+	} else {
+		if (const char* display = std::getenv("DISPLAY"); display != nullptr && display[0] != '\0') {
+			names.emplace_back(display);
+		}
+		if (std::find(names.begin(), names.end(), ":0") == names.end()) {
+			names.emplace_back(":0");
+		}
+	}
+	Root found;
+	for (const auto& name: names) {
+		Root root;
+		if (!root.Connect(name)) {
+			continue;
+		}
+		if (root.HasState()) {
+			found.Close();
+			return root;
+		}
+		if (found.conn == nullptr) {
+			found = root;
+		} else {
+			root.Close();
+		}
+	}
+	return found;
+}
+
 void Poll() {
-	xcb_connection_t* conn = xcb_connect(nullptr, nullptr);
-	if (xcb_connection_has_error(conn) != 0) {
-		xcb_disconnect(conn);
-		return;
-	}
-	const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(conn)).data;
-	if (screen == nullptr) {
-		xcb_disconnect(conn);
-		return;
-	}
-	const xcb_window_t root     = screen->root;
-	const xcb_atom_t   feedback = Atom(conn, "GAMESCOPE_VRR_FEEDBACK");
-	const xcb_atom_t   refresh  = Atom(conn, "GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK");
-	bool               logged   = false;
-	bool               last_vrr = false;
-	uint32_t           last_hz  = 0;
-	while (xcb_connection_has_error(conn) == 0) {
-		uint32_t in_use = 0;
-		uint32_t hz     = 0;
-		const bool vrr  = Cardinal(conn, root, feedback, &in_use) && in_use != 0;
-		if (!Cardinal(conn, root, refresh, &hz)) {
-			hz = 0;
+	bool     logged   = false;
+	bool     last_vrr = false;
+	uint32_t last_hz  = 0;
+	for (;;) {
+		Root root = FindRoot();
+		if (root.conn == nullptr) {
+			break;
 		}
-		g_display_hz.store(hz, std::memory_order_relaxed);
-		g_gamescope_vrr.store(vrr, std::memory_order_relaxed);
-		if (!logged || vrr != last_vrr || hz != last_hz) {
-			std::fprintf(stderr, "video out: gamescope reports VRR %s, display at %u Hz%s\n", vrr ? "in use" : "not in use", hz,
-			             Mode() == 1 ? " (KYTY_VRR=1: VRR timing on)" : (vrr ? ": flips are timed for VRR" : ""));
-			logged   = true;
-			last_vrr = vrr;
-			last_hz  = hz;
+		// Without gamescope's state on any display, the search runs again every 10 s (gamescope may
+		// come up later); on the display that has it, polling goes on as long as the connection.
+		const bool has_state = root.HasState();
+		for (int polls = 0; xcb_connection_has_error(root.conn) == 0 && (has_state || polls < 10); polls++) {
+			uint32_t   in_use = 0;
+			uint32_t   hz     = 0;
+			const bool vrr    = Cardinal(root.conn, root.root, root.feedback, &in_use) && in_use != 0;
+			if (!Cardinal(root.conn, root.root, root.refresh, &hz)) {
+				hz = 0;
+			}
+			g_display_hz.store(hz, std::memory_order_relaxed);
+			g_gamescope_vrr.store(vrr, std::memory_order_relaxed);
+			if (!logged || vrr != last_vrr || hz != last_hz) {
+				std::fprintf(stderr, "video out: gamescope reports VRR %s, display at %u Hz (root window of %s)%s\n",
+				             vrr ? "in use" : "not in use", hz, root.name.c_str(),
+				             Mode() == 1 ? " (KYTY_VRR=1: VRR timing on)" : (vrr ? ": flips are timed for VRR" : ""));
+				logged   = true;
+				last_vrr = vrr;
+				last_hz  = hz;
+			}
+			std::this_thread::sleep_for(std::chrono::seconds(1));
 		}
-		std::this_thread::sleep_for(std::chrono::seconds(1));
+		const bool lost = xcb_connection_has_error(root.conn) != 0;
+		root.Close();
+		if (lost) {
+			break;
+		}
 	}
 	g_gamescope_vrr.store(false, std::memory_order_relaxed);
 	g_display_hz.store(0, std::memory_order_relaxed);
-	xcb_disconnect(conn);
+	if (logged) {
+		std::fprintf(stderr, "video out: the connection to gamescope's root window is lost\n");
+	}
 }
 
 #endif
@@ -130,7 +209,7 @@ void Start() {
 			std::fprintf(stderr, "video out: KYTY_VRR=1: flips are timed for VRR\n");
 		}
 #if defined(KYTY_DIRECT_PRESENT) && KYTY_DIRECT_PRESENT
-		if (Mode() != 0 && std::getenv("DISPLAY") != nullptr) {
+		if (Mode() != 0 && (std::getenv("DISPLAY") != nullptr || std::getenv("KYTYPS5_ROOT_DISPLAY") != nullptr)) {
 			// Never joined: a connection that blocks holds only this thread, until the process ends.
 			std::thread(Poll).detach();
 		}
