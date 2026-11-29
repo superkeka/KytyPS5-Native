@@ -539,7 +539,7 @@ public:
 		});
 		if (ok) {
 			EraseViewsUnlocked(vaddr, size);
-			m_views[vaddr] = View {size, offset, false};
+			SetViewUnlocked(vaddr, View {size, offset, false});
 			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, false});
 		}
 		return ok;
@@ -573,7 +573,7 @@ public:
 			it->second.gpu = true;
 		} else {
 			EraseViewsUnlocked(vaddr, size);
-			m_views[vaddr] = View {size, offset, true};
+			SetViewUnlocked(vaddr, View {size, offset, true});
 		}
 		// Publish only after the existing page-table wait. Unrelated lookups can proceed while
 		// it waits; a pending/replaced range is not advertised as ready for GPU writes.
@@ -2177,6 +2177,38 @@ private:
 		}
 	}
 
+	// Adds the view at `vaddr` to (or removes it from) the lists of the blocks its bytes lie in.
+	void IndexViewUnlocked(uint64_t vaddr, const View& view, bool add) {
+		if (view.size == 0) {
+			return;
+		}
+		const uint64_t first = view.offset / BlockSize();
+		const uint64_t last  = (view.offset + view.size - 1) / BlockSize();
+		if (add && m_block_views.size() <= last) {
+			m_block_views.resize(last + 1);
+		}
+		for (uint64_t b = first; b <= last && b < m_block_views.size(); b++) {
+			auto& list = m_block_views[b];
+			if (add) {
+				list.push_back(vaddr);
+			} else if (auto it = std::find(list.begin(), list.end(), vaddr); it != list.end()) {
+				*it = list.back();
+				list.pop_back();
+			}
+		}
+	}
+
+	// Records the view at `vaddr`, replacing one that starts there.
+	void SetViewUnlocked(uint64_t vaddr, const View& view) {
+		if (auto it = m_views.find(vaddr); it != m_views.end()) {
+			IndexViewUnlocked(vaddr, it->second, false);
+			it->second = view;
+		} else {
+			m_views.emplace(vaddr, view);
+		}
+		IndexViewUnlocked(vaddr, view, true);
+	}
+
 	// Forgets views in [vaddr, vaddr + size), keeping the parts of straddling views outside it.
 	void EraseViewsUnlocked(uint64_t vaddr, uint64_t size) {
 		m_mapping_index.Erase(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
@@ -2194,7 +2226,8 @@ private:
 				continue;
 			}
 			const View view = it->second;
-			it              = m_views.erase(it);
+			IndexViewUnlocked(vs, view, false);
+			it = m_views.erase(it);
 			if (vs < vaddr) {
 				keep.emplace_back(vs, View {vaddr - vs, view.offset, view.gpu});
 			}
@@ -2203,7 +2236,7 @@ private:
 			}
 		}
 		for (const auto& [at, view]: keep) {
-			m_views[at] = view;
+			SetViewUnlocked(at, view);
 		}
 	}
 
@@ -2477,7 +2510,17 @@ private:
 		});
 		bool                  executable = false;
 		std::optional<HostMaps> maps; // read once, at the first view of the block
-		for (const auto& [view_addr, view]: m_views) {
+		std::vector<uint64_t>   block_views;
+		if (index < m_block_views.size()) {
+			block_views = m_block_views[index];
+			std::sort(block_views.begin(), block_views.end());
+		}
+		for (const uint64_t view_addr: block_views) {
+			const auto view_it = m_views.find(view_addr);
+			if (view_it == m_views.end()) {
+				continue;
+			}
+			const View& view = view_it->second;
 			const uint64_t vs = std::max(view.offset, start);
 			const uint64_t ve = std::min(view.offset + view.size, start + block.size);
 			if (vs >= ve) {
@@ -2928,6 +2971,9 @@ private:
 	uint64_t                      m_touched_bytes  = 0;
 	std::vector<Block>            m_blocks;
 	std::map<uint64_t, View>      m_views;     // guest VA -> view of the backing
+	// For each block, the guest VAs of the views that map some of its bytes (IndexViewUnlocked), so promoting a
+	// block visits its own views, not all of them: a title maps tens of thousands of views.
+	std::vector<std::vector<uint64_t>> m_block_views;
 	std::map<uint64_t, uint64_t>  m_coherent;  // backing ranges of coherent memory types: start -> end
 	GpuMappingIndex              m_mapping_index; // read-only queries never acquire m_lock
 	Bo                            m_dummy;     // GPU target of every non-resident block
