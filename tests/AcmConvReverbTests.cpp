@@ -106,6 +106,7 @@ void Convolves(uint32_t block, uint32_t ring_blocks, uint32_t filter_blocks, uin
 		// Nothing is computed before the batch starts: a title may still prepare its buffers.
 		Acm::AcmBatchId batch = 0;
 		Check(Acm::AcmBatchStartBuffers(1, 0, nullptr, nullptr, &batch) == 0, "AcmBatchStartBuffers");
+		Check(Acm::AcmBatchWait(1, batch, 0) == 0, "AcmBatchWait");
 		for (uint32_t i = 0; i < block; i++) {
 			const size_t t      = static_cast<size_t>(n) * block + i;
 			double       expect = 0.0;

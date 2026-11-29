@@ -8,9 +8,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -237,6 +240,39 @@ struct AcmConvJob {
 static std::mutex               g_acm_pending_mutex;
 static std::vector<AcmConvJob>  g_acm_pending;
 
+// Started batches run on a thread of their own, the way the console's audio DSP runs them beside the title: a start
+// hands the jobs recorded so far over in order, AcmBatchWait returns once that batch is done. The title's audio thread
+// no longer computes the reverb itself (a quarter of it in a streaming open-world title). KYTY_ACM_ASYNC=0 runs a
+// batch's jobs on the thread that starts it, as before.
+static bool acm_async() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_ACM_ASYNC");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+struct AcmBatchWork {
+	AcmBatchId              id = 0;
+	std::vector<AcmConvJob> jobs;
+	std::chrono::steady_clock::time_point started;
+};
+// The ACM thread's state. Never destroyed: the thread waits on it for good, and a condition variable destroyed at exit
+// while a thread waits on it blocks the exit.
+struct AcmWorkState {
+	std::mutex               mutex;
+	std::condition_variable  work_cv;
+	std::condition_variable  done_cv;
+	std::deque<AcmBatchWork> work;
+	AcmBatchId               done = 0; // every batch up to this one has run
+	std::unordered_map<AcmBatchId, std::chrono::steady_clock::time_point> started; // KYTY_ACM_STATS
+	uint64_t waits = 0, wait_ns = 0, wait_max_ns = 0, gap_ns = 0;
+};
+static AcmWorkState& acm_work() {
+	static auto* state = new AcmWorkState;
+	return *state;
+}
+
+
 static void acm_conv_run(const AcmConvJob& job) {
 	AcmReverbInput*    input = job.input;
 	const uint32_t     count = job.count;
@@ -376,11 +412,23 @@ static void acm_conv_run(const AcmConvJob& job) {
 		g_acm_conv_report_ms = now_ms;
 	}
 	if (stats && now_ms - g_acm_conv_report_ms >= 10000) {
-		std::fprintf(stderr, "[acm] conv in %.1f s: %llu jobs (%llu with sound), %.1f us each (max %.1f), %.1f blocks a job, %.1f%% of a core\n",
+		uint64_t waits = 0, wait_ns = 0, wait_max_ns = 0, gap_ns = 0;
+		{
+			std::lock_guard work_lock(acm_work().mutex);
+			waits = acm_work().waits, wait_ns = acm_work().wait_ns, wait_max_ns = acm_work().wait_max_ns, gap_ns = acm_work().gap_ns;
+			acm_work().waits = acm_work().wait_ns = acm_work().wait_max_ns = acm_work().gap_ns = 0;
+		}
+		std::fprintf(stderr,
+		             "[acm] conv in %.1f s: %llu jobs (%llu with sound), %.1f us each (max %.1f), %.1f blocks a job, %.1f%% of a core%s; "
+		             "%llu waits: start to wait %.1f us, blocked %.1f us (max %.1f)\n",
 		             static_cast<double>(now_ms - g_acm_conv_report_ms) / 1000.0, static_cast<unsigned long long>(g_acm_conv_jobs),
 		             static_cast<unsigned long long>(g_acm_conv_loud), static_cast<double>(g_acm_conv_ns) / 1000.0 / g_acm_conv_jobs,
 		             static_cast<double>(g_acm_conv_max_ns) / 1000.0, static_cast<double>(g_acm_conv_blocks) / g_acm_conv_jobs,
-		             static_cast<double>(g_acm_conv_ns) / 1e4 / static_cast<double>(now_ms - g_acm_conv_report_ms));
+		             static_cast<double>(g_acm_conv_ns) / 1e4 / static_cast<double>(now_ms - g_acm_conv_report_ms),
+		             acm_async() ? " (on the ACM thread)" : "", static_cast<unsigned long long>(waits),
+		             waits != 0 ? static_cast<double>(gap_ns) / 1000.0 / static_cast<double>(waits) : 0.0,
+		             waits != 0 ? static_cast<double>(wait_ns) / 1000.0 / static_cast<double>(waits) : 0.0,
+		             static_cast<double>(wait_max_ns) / 1000.0);
 		g_acm_conv_jobs = g_acm_conv_ns = g_acm_conv_max_ns = g_acm_conv_blocks = g_acm_conv_loud = 0;
 		g_acm_conv_report_ms = now_ms;
 	}
@@ -426,6 +474,79 @@ static void acm_conv_flush() {
 	}
 }
 
+static bool acm_batch_done(AcmBatchId batch) { return static_cast<int32_t>(acm_work().done - batch) >= 0; }
+
+static void acm_worker() {
+	for (;;) {
+		AcmBatchWork work;
+		{
+			std::unique_lock lock(acm_work().mutex);
+			acm_work().work_cv.wait(lock, [] { return !acm_work().work.empty(); });
+			work = std::move(acm_work().work.front());
+			acm_work().work.pop_front();
+		}
+		for (const auto& job: work.jobs) {
+			acm_conv_run(job);
+		}
+		{
+			std::lock_guard lock(acm_work().mutex);
+			acm_work().done = work.id;
+		}
+		acm_work().done_cv.notify_all();
+	}
+}
+
+// A batch starts: its jobs (those recorded since the last start) run, here or on the worker. Returns its id, taken
+// with the hand-over so the worker gets batches in the order of their ids.
+static AcmBatchId acm_batch_start() {
+	if (!acm_async()) {
+		acm_conv_flush();
+		return g_acm_next_batch.fetch_add(1, std::memory_order_relaxed);
+	}
+	static std::once_flag worker;
+	std::call_once(worker, [] { std::thread(acm_worker).detach(); });
+	AcmBatchWork work;
+	work.started = std::chrono::steady_clock::now();
+	{
+		std::lock_guard lock(g_acm_pending_mutex);
+		work.jobs.swap(g_acm_pending);
+	}
+	AcmBatchId id = 0;
+	{
+		std::lock_guard lock(acm_work().mutex);
+		id      = g_acm_next_batch.fetch_add(1, std::memory_order_relaxed);
+		work.id = id;
+		acm_work().started[id] = work.started;
+		acm_work().work.push_back(std::move(work));
+	}
+	acm_work().work_cv.notify_one();
+	return id;
+}
+
+// Waits until batch `batch` has run (each one in order after the one before it).
+static void acm_batch_wait(AcmBatchId batch) {
+	if (!acm_async()) {
+		acm_conv_flush();
+		return;
+	}
+	const auto      t0 = std::chrono::steady_clock::now();
+	std::unique_lock lock(acm_work().mutex);
+	acm_work().done_cv.wait(lock, [batch] { return acm_batch_done(batch) || static_cast<int32_t>(batch - g_acm_next_batch.load()) >= 0; });
+	const auto t1 = std::chrono::steady_clock::now();
+	const auto it = acm_work().started.find(batch);
+	acm_work().waits++;
+	const auto waited = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+	acm_work().wait_ns += waited;
+	acm_work().wait_max_ns = std::max(acm_work().wait_max_ns, waited);
+	if (it != acm_work().started.end()) {
+		acm_work().gap_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t0 - it->second).count());
+		acm_work().started.erase(it);
+	}
+	if (acm_work().started.size() > 4096) {
+		acm_work().started.clear(); // batches started and never waited for
+	}
+}
+
 int KYTY_SYSV_ABI AcmContextCreate(AcmContextId* context) {
 	PRINT_NAME();
 
@@ -448,7 +569,6 @@ int KYTY_SYSV_ABI AcmBatchStartBuffer(AcmContextId context, const void* batch_co
                                       size_t batch_size, AcmBatchError* batch_error,
                                       AcmBatchId* batch) {
 	PRINT_NAME();
-	acm_conv_flush();
 
 	EXIT_NOT_IMPLEMENTED(batch == nullptr);
 
@@ -456,7 +576,7 @@ int KYTY_SYSV_ABI AcmBatchStartBuffer(AcmContextId context, const void* batch_co
 		std::memset(batch_error, 0, sizeof(AcmBatchError));
 	}
 
-	*batch = g_acm_next_batch.fetch_add(1, std::memory_order_relaxed);
+	*batch = acm_batch_start();
 
 	return OK;
 }
@@ -465,7 +585,6 @@ int KYTY_SYSV_ABI AcmBatchStartBuffers(AcmContextId context, uint32_t batch_info
                                        const AcmBatchInfo* const batch_info[],
                                        AcmBatchError* batch_error, AcmBatchId* batch) {
 	PRINT_NAME();
-	acm_conv_flush();
 
 	EXIT_NOT_IMPLEMENTED(batch_info_count != 0 && batch_info == nullptr);
 	EXIT_NOT_IMPLEMENTED(batch == nullptr);
@@ -474,13 +593,13 @@ int KYTY_SYSV_ABI AcmBatchStartBuffers(AcmContextId context, uint32_t batch_info
 		std::memset(batch_error, 0, sizeof(AcmBatchError));
 	}
 
-	*batch = g_acm_next_batch.fetch_add(1, std::memory_order_relaxed);
+	*batch = acm_batch_start();
 
 	return OK;
 }
 
 int KYTY_SYSV_ABI AcmBatchWait(AcmContextId context, AcmBatchId batch, uint32_t timeout) {
-	acm_conv_flush();
+	acm_batch_wait(batch);
 	return OK;
 }
 
