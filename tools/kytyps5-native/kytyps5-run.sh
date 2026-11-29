@@ -70,8 +70,10 @@ if [ -f "$PRESENT" ]; then
 	esac
 fi
 # Games run on the gamescope Xwayland Steam gives them, the base layer is set on the root one (:0).
+# Kyty reads gamescope's state (VRR, refresh rate) on the root one too.
 export DISPLAY=${DISPLAY:-:1}
-ROOT_DISPLAY=${KYTYPS5_ROOT_DISPLAY:-:0}
+export KYTYPS5_ROOT_DISPLAY=${KYTYPS5_ROOT_DISPLAY:-:0}
+ROOT_DISPLAY=$KYTYPS5_ROOT_DISPLAY
 
 # One game at a time: two Kyty on the native path fight over the same GPU queues. The lock is held
 # for the whole session (the exit video too); a second launch leaves at once, Steam untouched.
@@ -91,7 +93,7 @@ if [ "$KEEP_STEAM" = 0 ] && [ -z "${KYTYPS5_DETACHED:-}" ] && steam_unit_active;
 	# The unit takes the lock itself: let it go here.
 	exec 9>&-
 	exec systemd-run --user --collect --quiet --unit="$unit" -E KYTYPS5_DETACHED=1 -E DISPLAY="$DISPLAY" \
-		-E HOME="$HOME" "$0" "$@"
+		-E KYTYPS5_ROOT_DISPLAY="$KYTYPS5_ROOT_DISPLAY" -E HOME="$HOME" "$0" "$@"
 fi
 
 APPID=${SteamAppId:-${SteamGameId:-0}}
