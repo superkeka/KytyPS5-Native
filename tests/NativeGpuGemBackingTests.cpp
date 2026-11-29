@@ -1,4 +1,5 @@
 #include "graphics/native_gpu/gemBacking.h"
+#include "graphics/native_gpu/nativeKfd.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +26,7 @@ int main() {
 #include <unistd.h>
 
 using Libs::Graphics::NativeGpu::GemBacking;
+using Libs::Graphics::NativeGpu::KfdQueue;
 
 namespace {
 
@@ -181,6 +183,18 @@ void RunStore(int fd, uint32_t ctx, const Buffer& ib, const Buffer& code, uint64
 } // namespace
 
 int main() {
+	// The CUs of a KFD queue's save area, from the topology's cwsr_size (no device needed): the stock amdgpu sizes it
+	// for the 24 CUs it counted at init (the BC-250's own numbers), a patched one for 36, 38 or 40, whose control
+	// stacks are all 16 KiB.
+	{
+		auto cwsr_for = [](uint32_t cus, uint32_t ctl) { return cus * 0x55000u + ctl; };
+		Check(KfdQueue::SaveAreaCus(24, 40, 8368128, 12288) == 24, "stock amdgpu: the save area is for the 24 counted CUs");
+		Check(KfdQueue::SaveAreaCus(36, 40, cwsr_for(36, 0x4000), 0x4000) == 36, "a 36-CU board: not 40 from the control stack");
+		Check(KfdQueue::SaveAreaCus(38, 40, cwsr_for(38, 0x4000), 0x4000) == 38, "a 38-CU board: not 40 from the control stack");
+		Check(KfdQueue::SaveAreaCus(24, 40, cwsr_for(40, 0x4000), 0x4000) == 40, "a patched amdgpu sizing for every CU: 40");
+		Check(KfdQueue::SaveAreaCus(24, 40, 12345678, 12288) == 24, "no formula match: the control stack decides");
+	}
+
 	const char* device = "/dev/dri/renderD128";
 	int         probe  = ::open(device, O_RDWR | O_CLOEXEC);
 	if (probe < 0) {
