@@ -672,7 +672,9 @@ public:
 			return true;
 		}
 		std::lock_guard<std::mutex> lock(m_lock);
+		const KeptWindows kept = KeptWindowsUnlocked(vaddr, size);
 		EraseViewsUnlocked(vaddr, size);
+		RemapKeptUnlocked(vaddr, size, kept);
 		// With explicit sync the unmap does not wait for this VM's jobs, so a job still running on the range must not
 		// fault (on this board a GPU VM fault halts the wave and the ring with it): the range goes PRT, which reads zeros
 		// and drops writes, the way a PRT aperture's holes behave, and the next mapping there replaces it.
@@ -689,6 +691,78 @@ public:
 		MarkVaStale();
 		MapNetHolesUnlocked(vaddr, size, true);
 		return ok;
+	}
+
+	// The 2 MiB windows around the ends of a range about to be unmapped, when one GPU-mapped view covers the whole window:
+	// amdgpu may then hold its mapping as one 2 MiB entry. Cutting into such an entry makes the kernel build a page table
+	// of zeros, write only the cut range and switch to that table at the end of the ioctl; the part of the old mapping
+	// kept around the cut waits for its buffer's next update (the next CS ioctl), and a job still running on it faults
+	// (AMM unmapping the tail of a 2 MiB-aligned allocation whose head the GPU still reads: VMID 1 read faults in its
+	// first few hundred KiB). RemapKeptUnlocked maps the kept part again by itself first, so the split writes it in the
+	// same ioctl. KYTY_NATIVE_GPU_KEPT_REMAP=0 leaves it out.
+	struct KeptWindows {
+		bool head = false; // the window holding vaddr, when vaddr is not 2 MiB aligned
+		bool tail = false; // the window holding vaddr + size, when that is not 2 MiB aligned
+	};
+	static constexpr uint64_t kHugeEntry = 2ull << 20u;
+	static bool KeptRemap() {
+		static const bool on = [] {
+			const char* v = std::getenv("KYTY_NATIVE_GPU_KEPT_REMAP");
+			return v == nullptr || v[0] != '0';
+		}();
+		return on;
+	}
+	KeptWindows KeptWindowsUnlocked(uint64_t vaddr, uint64_t size) const {
+		KeptWindows   k;
+		if (!KeptRemap()) {
+			return k;
+		}
+		const auto covered = [&](uint64_t window) {
+			auto it = m_views.upper_bound(window);
+			if (it == m_views.begin()) {
+				return false;
+			}
+			--it;
+			return it->second.gpu && it->first <= window && it->first + it->second.size >= window + kHugeEntry;
+		};
+		const uint64_t end = vaddr + size;
+		k.head             = (vaddr & (kHugeEntry - 1)) != 0 && covered(vaddr & ~(kHugeEntry - 1));
+		k.tail             = (end & (kHugeEntry - 1)) != 0 && covered(end & ~(kHugeEntry - 1));
+		return k;
+	}
+	// Maps again, as BindView does, what the views still map of the windows KeptWindowsUnlocked found, outside the range.
+	void RemapKeptUnlocked(uint64_t vaddr, uint64_t size, const KeptWindows& k) {
+		const auto remap = [&](uint64_t lo, uint64_t hi) {
+			auto it = m_views.upper_bound(lo);
+			if (it != m_views.begin()) {
+				--it;
+			}
+			for (; it != m_views.end() && it->first < hi; ++it) {
+				const uint64_t vs = std::max(lo, it->first);
+				const uint64_t ve = std::min(hi, it->first + it->second.size);
+				if (vs >= ve || !it->second.gpu) {
+					continue;
+				}
+				const uint64_t offset = it->second.offset + (vs - it->first);
+				ForEachBackingPiece(offset, ve - vs, [&](const Bo& bo, uint64_t, uint64_t inner, bool resident, bool carved, uint64_t done, uint64_t part) {
+					if (carved) {
+						return VaOp(AMDGPU_VA_OP_REPLACE, bo.handle, vs + done, inner, part) == 0;
+					}
+					return VaReplace(resident ? bo.handle : m_dummy.handle, vs + done, inner, offset + done, part) == 0;
+				});
+				if (m_kept_remaps.fetch_add(1, std::memory_order_relaxed) < 4) {
+					std::fprintf(stderr, "GemBacking: 0x%llx (+0x%llx) mapped again before an unmap cuts its 2 MiB window\n",
+					             static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ve - vs));
+				}
+			}
+		};
+		const uint64_t end = vaddr + size;
+		if (k.head) {
+			remap(vaddr & ~(kHugeEntry - 1), vaddr);
+		}
+		if (k.tail) {
+			remap(end, (end & ~(kHugeEntry - 1)) + kHugeEntry);
+		}
 	}
 
 	// True when [vaddr, vaddr + size) lies in one PRT aperture, whose unmapped pages read zeros on the GPU.
@@ -713,6 +787,8 @@ public:
 	// Binds into a net hole that got a PRT pre-split, and unmaps that left PRT in the net, so far.
 	[[nodiscard]] uint64_t NetPresplits() const { return m_net_presplits.load(std::memory_order_relaxed); }
 	[[nodiscard]] uint64_t NetUnmaps() const { return m_net_unmaps.load(std::memory_order_relaxed); }
+	// Kept parts mapped again around partial unmaps of 2 MiB windows (RemapKeptUnlocked), so far.
+	[[nodiscard]] uint64_t KeptRemaps() const { return m_kept_remaps.load(std::memory_order_relaxed); }
 
 	// For tests: every GEM_VA this backing issues from now on is appended to *trace (nullptr stops it).
 	struct VaTraceOp {
@@ -3148,6 +3224,7 @@ private:
 	static constexpr uint64_t     kNetBottom = 0x10000ull; // AMDGPU_VA_RESERVED_BOTTOM: GEM_VA refuses VA below
 	mutable std::atomic<uint64_t> m_net_presplits {0};     // PreSplitNetUnlocked's PRT pre-splits
 	mutable std::atomic<uint64_t> m_net_unmaps {0};        // unmaps that left PRT inside the net
+	mutable std::atomic<uint64_t> m_kept_remaps {0};       // RemapKeptUnlocked's maps of kept parts
 	std::vector<VaTraceOp>*       m_va_trace = nullptr;    // TraceVaOps
 	std::atomic<bool>             m_map_overflow {false}; // a block with GPU access stayed out of map-time residency
 	std::atomic<bool>             m_alloc_failed {false}; // PromoteBackingAtAlloc ran out of RAM: not the PS5 mode
