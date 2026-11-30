@@ -1,5 +1,6 @@
 #include "common/threads.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono> // IWYU pragma: keep
@@ -57,6 +58,21 @@ static CONDITION_VARIABLE* ToCv(void** storage) {
 #endif
 
 namespace Common {
+
+uint32_t GuestWaitSliceMicros() {
+	static const uint32_t slice = [] {
+		if (const char* v = std::getenv("KYTY_GUEST_WAIT_SLICE_US"); v != nullptr && v[0] != '\0') {
+			const unsigned long us = std::strtoul(v, nullptr, 10);
+			return static_cast<uint32_t>(std::clamp<unsigned long>(us, 1000ul, 3600000000ul));
+		}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		return 10000u;
+#else
+		return 3600000000u;
+#endif
+	}();
+	return slice;
+}
 
 static wait_poll_func_t g_cond_wait_poll_callback = nullptr;
 
@@ -159,7 +175,7 @@ void CondVar::Wait(Mutex* mutex) {
 #else
 		m_cv.wait(mutex->m_mutex);
 #endif
-	} else if (!WaitFor(mutex, 10000)) {
+	} else if (!WaitFor(mutex, GuestWaitSliceMicros())) {
 		mutex->Unlock();
 		callback();
 		mutex->Lock();

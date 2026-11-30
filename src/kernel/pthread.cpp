@@ -97,7 +97,10 @@ constexpr size_t   PTHREAD_STACK_INITIAL   = 0x200000;
 constexpr size_t   PTHREAD_STACK_EXTRA     = 0x100000;
 constexpr uint64_t PTHREAD_STACK_TOP       = 0x7efff8000ull;
 constexpr uint64_t PTHREAD_STACK_BOTTOM    = 0x0000040000ull;
-constexpr uint32_t SIGNAL_APC_POLL_MICROS  = 10000;
+// A guest wait's slice between looks for pending guest signals (Common::GuestWaitSliceMicros), read at first use.
+inline uint32_t SignalApcPollMicros() {
+	return Common::GuestWaitSliceMicros();
+}
 
 static constexpr KernelClockid KERNEL_CLOCK_REALTIME          = 0;
 static constexpr KernelClockid KERNEL_CLOCK_VIRTUAL           = 1;
@@ -398,6 +401,7 @@ struct PthreadPrivate {
 	int                   unique_id;
 	std::atomic_bool      detached;
 	std::atomic_bool      almost_done;
+	std::atomic_bool      signals_closed; // exiting: guest signal handlers would run on freed TLS
 	std::atomic_bool      free;
 	uint64_t              host_thread_id;
 	uintptr_t             guest_host_rbx;
@@ -505,7 +509,7 @@ void PthreadWakeForSignal(Pthread thread) {
 	}
 }
 
-void KernelDispatchPendingSignalForCurrentThread();
+void KernelPollPendingSignalsForCurrentThread();
 
 // FIFO and round robin, the only policies a title can set, with their priorities: a smaller number is
 // more important.
@@ -536,11 +540,11 @@ static void SchedulerBackoffOnce() {
 // A sleep is one absolute deadline, as on the PS5, whatever number of slices the signal polls cut it in.
 static void SleepNanoWithSignalPoll(uint64_t nanoseconds) {
 	if (nanoseconds == 0) {
-		KernelDispatchPendingSignalForCurrentThread();
+		KernelPollPendingSignalsForCurrentThread();
 		return;
 	}
 
-	constexpr uint64_t poll_nanos = static_cast<uint64_t>(SIGNAL_APC_POLL_MICROS) * 1000ull;
+	const uint64_t poll_nanos = static_cast<uint64_t>(SignalApcPollMicros()) * 1000ull;
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 	constexpr uint64_t NANOS_PER_SEC = 1000000000ull;
 
@@ -554,14 +558,14 @@ static void SleepNanoWithSignalPoll(uint64_t nanoseconds) {
 		const uint64_t target = std::min(deadline, current + poll_nanos);
 		const timespec until  = {.tv_sec = static_cast<time_t>(target / NANOS_PER_SEC), .tv_nsec = static_cast<long>(target % NANOS_PER_SEC)};
 		clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, nullptr);
-		KernelDispatchPendingSignalForCurrentThread();
+		KernelPollPendingSignalsForCurrentThread();
 	}
 #else
 	while (nanoseconds > 0) {
 		const auto step = std::min<uint64_t>(nanoseconds, poll_nanos);
 		Common::Thread::SleepNano(step);
 		nanoseconds -= step;
-		KernelDispatchPendingSignalForCurrentThread();
+		KernelPollPendingSignalsForCurrentThread();
 	}
 #endif
 }
@@ -1078,6 +1082,7 @@ void PthreadInitSelfForMainThread() {
 	g_pthread_self->free            = false;
 	g_pthread_self->detached        = false;
 	g_pthread_self->almost_done     = false;
+	g_pthread_self->signals_closed  = false;
 	g_pthread_self->entry           = nullptr;
 	g_pthread_self->arg             = nullptr;
 
@@ -1144,7 +1149,9 @@ void Initialize() {
 
 	g_pthread_context->SetPthreadStaticObjects(new PthreadStaticObjects);
 	g_pthread_context->SetPthreadPool(new PthreadPool);
-	Common::CondVar::SetWaitPollCallback(KernelDispatchPendingSignalForCurrentThread);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	Common::CondVar::SetWaitPollCallback(KernelPollPendingSignalsForCurrentThread);
+#endif
 
 	PthreadMutexattr  default_mutexattr  = nullptr;
 	PthreadRwlockattr default_rwlockattr = nullptr;
@@ -1614,10 +1621,10 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 			break;
 		}
 		waiter.cv.wait_until(lock, std::min(deadline, now +
-		    std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
+		    std::chrono::microseconds(SignalApcPollMicros())));
 		if (mutex->owner != self) {
 			lock.unlock();
-			KernelDispatchPendingSignalForCurrentThread();
+			KernelPollPendingSignalsForCurrentThread();
 			lock.lock();
 		}
 	}
@@ -1838,6 +1845,7 @@ Pthread PthreadPool::Create() {
 	ret->free        = false;
 	ret->detached    = false;
 	ret->almost_done = false;
+	ret->signals_closed = false;
 	ret->attr        = nullptr;
 
 	m_threads.push_back(ret);
@@ -2728,17 +2736,17 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 				}
 
 				const auto remaining = deadline - now;
-				const auto poll = (remaining < std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)
+				const auto poll = (remaining < std::chrono::microseconds(SignalApcPollMicros())
 				                       ? remaining
 				                       : std::chrono::steady_clock::duration(
-				                             std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
+				                             std::chrono::microseconds(SignalApcPollMicros())));
 				rwlock->cv.wait_for(lock, poll);
 			} else {
-				rwlock->cv.wait_for(lock, std::chrono::microseconds(SIGNAL_APC_POLL_MICROS));
+				rwlock->cv.wait_for(lock, std::chrono::microseconds(SignalApcPollMicros()));
 			}
 		}
 
-		KernelDispatchPendingSignalForCurrentThread();
+		KernelPollPendingSignalsForCurrentThread();
 	}
 }
 
@@ -3223,15 +3231,15 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 			}
 
 			const auto remaining = deadline - now;
-			const auto poll      = (remaining < std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)
+			const auto poll      = (remaining < std::chrono::microseconds(SignalApcPollMicros())
 			                            ? remaining
 			                            : std::chrono::steady_clock::duration(
-			                                  std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
+			                                  std::chrono::microseconds(SignalApcPollMicros())));
 			thread->cond_cv.wait_for(cond_lock, poll);
 
 			if (!ready()) {
 				cond_lock.unlock();
-				KernelDispatchPendingSignalForCurrentThread();
+				KernelPollPendingSignalsForCurrentThread();
 				cond_lock.lock();
 			}
 		}
@@ -3309,15 +3317,15 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 		}
 
 		const auto remaining = deadline - now;
-		const auto poll      = (remaining < std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)
+		const auto poll      = (remaining < std::chrono::microseconds(SignalApcPollMicros())
 		                            ? remaining
 		                            : std::chrono::steady_clock::duration(
-		                                  std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
+		                                  std::chrono::microseconds(SignalApcPollMicros())));
 		thread->cond_cv.wait_for(cond_lock, poll);
 
 		if (!ready()) {
 			cond_lock.unlock();
-			KernelDispatchPendingSignalForCurrentThread();
+			KernelPollPendingSignalsForCurrentThread();
 			cond_lock.lock();
 		}
 	}
@@ -3380,10 +3388,10 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
 
 	while (!ready()) {
-		thread->cond_cv.wait_for(cond_lock, std::chrono::microseconds(SIGNAL_APC_POLL_MICROS));
+		thread->cond_cv.wait_for(cond_lock, std::chrono::microseconds(SignalApcPollMicros()));
 		if (!ready()) {
 			cond_lock.unlock();
-			KernelDispatchPendingSignalForCurrentThread();
+			KernelPollPendingSignalsForCurrentThread();
 			cond_lock.lock();
 		}
 	}
@@ -3456,7 +3464,7 @@ bool PthreadHasAnyPendingSignal(Pthread thread) {
 }
 
 bool PthreadTakePendingSignal(Pthread thread, int signum) {
-	if (thread == nullptr || signum < 0 || signum >= 64) {
+	if (thread == nullptr || thread->signals_closed.load(std::memory_order_acquire) || signum < 0 || signum >= 64) {
 		return false;
 	}
 
@@ -3505,6 +3513,8 @@ static void CleanupThread(void* arg) {
 
 	DestructPthreadSpecific();
 
+	// Guest signal handlers stop here: they would run on freed TLS.
+	thread->signals_closed = true;
 	auto* rt = Common::Singleton<Loader::RuntimeLinker>::Instance();
 	rt->DeleteTlss(thread->unique_id);
 
@@ -3542,6 +3552,14 @@ static void* RunThread(void* arg) {
 #endif
 	thread->host_thread_id = os_thread_id;
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+	{
+		// A thread created inside a guest signal handler starts with the dispatch signal blocked; its waits no
+		// longer poll for pending signals, so it must take the host signal.
+		sigset_t dispatch_signal;
+		sigemptyset(&dispatch_signal);
+		sigaddset(&dispatch_signal, Common::HostException::GuestSignalDispatchSignal());
+		pthread_sigmask(SIG_UNBLOCK, &dispatch_signal, nullptr);
+	}
 	if (!thread->name.empty()) {
 #if defined(__APPLE__)
 		pthread_setname_np(thread->name.substr(0, 63).c_str());
@@ -3633,6 +3651,7 @@ int KYTY_SYSV_ABI PthreadCreate(Pthread* thread, const PthreadAttr* attr,
 		created_thread->arg             = arg;
 		created_thread->guest.thread_id = ++g_pthread_thread_id;
 		created_thread->almost_done     = false;
+		created_thread->signals_closed  = false;
 		created_thread->detached        = created_thread->attr->detached;
 		created_thread->unique_id       = -1;
 
@@ -3704,8 +3723,10 @@ int KYTY_SYSV_ABI PthreadJoin(Pthread thread, void** value) {
 
 	if (result == 0) {
 		FreeGuestStack(thread->attr);
+		thread->pending_signal_mask.store(0, std::memory_order_relaxed); // signals the exiting thread did not take
 
 		thread->almost_done = false;
+		thread->signals_closed = false;
 		thread->free        = true;
 	}
 
@@ -4383,10 +4404,10 @@ int KYTY_SYSV_ABI pthread_once(void* once_control, void(KYTY_SYSV_ABI* init_rout
 					once->state = PTHREAD_ONCE_WAIT;
 					while (once->state == PTHREAD_ONCE_WAIT) {
 						g_pthread_once_cv.wait_for(
-						    lock, std::chrono::microseconds(LibKernel::SIGNAL_APC_POLL_MICROS));
+						    lock, std::chrono::microseconds(LibKernel::SignalApcPollMicros()));
 						if (once->state == PTHREAD_ONCE_WAIT) {
 							lock.unlock();
-							LibKernel::KernelDispatchPendingSignalForCurrentThread();
+							LibKernel::KernelPollPendingSignalsForCurrentThread();
 							lock.lock();
 						}
 					}

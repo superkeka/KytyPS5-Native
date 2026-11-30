@@ -1,6 +1,7 @@
 #ifndef KERNEL_WAITSLOT_H_
 #define KERNEL_WAITSLOT_H_
 
+#include "common/threads.h"
 #include "common/config.h"
 
 #include <algorithm>
@@ -124,7 +125,7 @@ private:
 #endif
 };
 
-void KernelDispatchPendingSignalForCurrentThread();
+void KernelPollPendingSignalsForCurrentThread();
 
 // Microseconds since `start`, saturated.
 inline uint32_t WaitElapsedMicros(std::chrono::steady_clock::time_point start) {
@@ -132,11 +133,11 @@ inline uint32_t WaitElapsedMicros(std::chrono::steady_clock::time_point start) {
 	return micros >= 0xffffffffll ? 0xffffffffu : static_cast<uint32_t>(micros);
 }
 
-// A registered waiter, the object's lock not held: spins, then sleeps in slices of at most 10 ms with the thread's
-// pending guest signals dispatched between them, until released or, for a timed wait, `micros` after `start`.
+// A registered waiter, the object's lock not held: spins, then sleeps in slices (Common::GuestWaitSliceMicros: 10 ms on
+// Windows, where a guest signal is dispatched between them; on Linux it comes as a host signal inside the sleep), until released or, for a timed wait, `micros` after `start`.
 // True when released; when false the caller takes the lock and looks again, as a release may have come since.
 inline bool WaitForRelease(WaitSlot* slot, bool infinitely, uint32_t micros, std::chrono::steady_clock::time_point start) {
-	constexpr uint32_t SIGNAL_POLL_MICROS = 10000;
+	const uint32_t SIGNAL_POLL_MICROS = Common::GuestWaitSliceMicros();
 
 	uint32_t spin = WaitSlot::SpinMicros();
 	if (!infinitely && spin > micros) {
@@ -157,7 +158,7 @@ inline bool WaitForRelease(WaitSlot* slot, bool infinitely, uint32_t micros, std
 		if (slot->Sleep(slice)) {
 			return true;
 		}
-		KernelDispatchPendingSignalForCurrentThread();
+		KernelPollPendingSignalsForCurrentThread();
 		if (slot->Released()) {
 			return true;
 		}

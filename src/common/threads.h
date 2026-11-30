@@ -14,6 +14,12 @@ void InitializeThreads();
 
 using wait_poll_func_t = void (*)();
 
+// How long a guest wait sleeps before it looks for a guest signal again. Windows queues a guest signal as a user APC
+// that runs only when a wait returns: 10 ms slices. Linux delivers it as a host signal that runs the handler inside
+// the wait, so a wait sleeps until it is signalled or times out (a slice of an hour; a wait that wakes on every
+// slice costs a context switch for nothing, ~100 a second per idle guest thread). KYTY_GUEST_WAIT_SLICE_US=<us> sets it.
+uint32_t GuestWaitSliceMicros();
+
 namespace Thread {
 
 void SleepMicro(uint32_t micros);
