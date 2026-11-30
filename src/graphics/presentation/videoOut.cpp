@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -73,6 +74,16 @@ constexpr int      VIDEO_OUT_BUFFER_INDEX_BLACK                         = -2;
 constexpr int      VIDEO_OUT_BUFFER_INDEX_BLANK                         = -1;
 constexpr int      VIDEO_OUT_BUFFER_NUM_MAX                             = 16;
 constexpr size_t   VIDEO_OUT_FLIP_QUEUE_CAPACITY                        = 16;
+// The flips a port may hold queued while the title records them, before libSceAgc's SetFlip waits for the
+// display (SubmitEopFlip with wait_for_slot): the one the display shows next and the one being recorded.
+// A title that records flips faster than its display (a 60 fps start on rate 1, or a scene that runs ahead)
+// then waits at the third, as on a console whose display cannot take them, instead of filling the 16-deep
+// queue. At the title's own flip rate that queue never drains, so every frame it held would reach the
+// screen that many frames late for the rest of the run (16 flips at 30 fps: 533 ms).
+// VIDEO_OUT_FLIP_QUEUE_CAPACITY stays the API's hard limit (used by titles that do not wait, and by CPU
+// flips). The depth must be at least 2: waiting with one flip pending would wait for a display that has
+// nothing it may show.
+constexpr size_t   VIDEO_OUT_FLIP_QUEUE_SUBMIT_DEPTH                     = 2;
 constexpr int      VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX                   = 4;
 constexpr uint64_t VIDEO_OUT_OUTPUT_MODE_DEFAULT                        = 0x0000000000000001ULL;
 constexpr uint64_t VIDEO_OUT_OUTPUT_MODE_119_88HZ                       = 0x000000000000000FULL;
@@ -262,14 +273,17 @@ public:
 	~FlipQueue();
 	KYTY_CLASS_NO_COPY(FlipQueue);
 
+	// `capacity`: the port's pending flips allowed, VIDEO_OUT_FLIP_QUEUE_CAPACITY or the submit depth.
 	bool Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t flip_arg, FlipRequestSource source,
-	             uint64_t& request_id);
+	             uint64_t& request_id, size_t capacity = VIDEO_OUT_FLIP_QUEUE_CAPACITY);
 	void Cancel(VideoOutConfig& cfg);
 	void Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer);
 	void Complete(uint64_t request_id);
 	// `on_gpu_thread`: the caller is the GPU thread, which alone moves CPU flips into m_requests, so
 	// a port full of CPU flips with nothing in m_requests can never drain there.
-	void WaitForSubmitSlot(VideoOutConfig& cfg, bool on_gpu_thread);
+	// `timeout_us`: 0 waits until a slot frees; otherwise false when the port did not drain in time.
+	bool WaitForSubmitSlot(VideoOutConfig& cfg, bool on_gpu_thread,
+	                       size_t capacity = VIDEO_OUT_FLIP_QUEUE_CAPACITY, uint32_t timeout_us = 0);
 	// `vrr`: the vblank at monotonic second `now` is a VRR one (Vrr::Active), whose flips are due by time.
 	bool Flip(bool vrr = false, double now = 0);
 	void GetFlipStatus(VideoOutConfig& cfg, VideoOutFlipStatus& out);
@@ -749,7 +763,8 @@ static void ReleaseDirectSlots(Graphics::DirectPresenter* direct, std::span<cons
 }
 
 static int ReserveFlipRequest(VideoOutDriver::Impl& driver, int handle, int index, int flip_mode,
-                              int64_t flip_arg, FlipRequestSource source, uint64_t& request_id) {
+                              int64_t flip_arg, FlipRequestSource source, uint64_t& request_id,
+                              size_t capacity = VIDEO_OUT_FLIP_QUEUE_CAPACITY) {
 	auto* video_out = driver.Get(handle);
 	if (video_out == nullptr) {
 		return VIDEO_OUT_ERROR_INVALID_HANDLE;
@@ -772,7 +787,7 @@ static int ReserveFlipRequest(VideoOutDriver::Impl& driver, int handle, int inde
 	     video_out->bus != VIDEO_OUT_BUS_TYPE_HMD2_MAIN)) {
 		return VIDEO_OUT_ERROR_INVALID_INDEX;
 	}
-	if (!driver.GetFlipQueue().Reserve(*video_out, index, flip_mode, flip_arg, source, request_id)) {
+	if (!driver.GetFlipQueue().Reserve(*video_out, index, flip_mode, flip_arg, source, request_id, capacity)) {
 		return VIDEO_OUT_ERROR_FLIP_QUEUE_FULL;
 	}
 	return OK;
@@ -1395,7 +1410,7 @@ bool VideoOutDriver::Impl::OverlayFrameReady() {
 }
 
 bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t flip_arg, FlipRequestSource source,
-                        uint64_t& request_id) {
+                        uint64_t& request_id, size_t capacity) {
 	Common::LockGuard lock(m_mutex);
 
 	// A newer slave request replaces the one not yet captured by a master flip.
@@ -1419,7 +1434,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t f
 		}
 		SignalDoneLocked();
 	}
-	if (cfg.flip_status.flipPendingNum >= VIDEO_OUT_FLIP_QUEUE_CAPACITY) {
+	if (static_cast<size_t>(cfg.flip_status.flipPendingNum) >= capacity) {
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::FlipsRejected);
 		return false;
 	}
@@ -1670,19 +1685,35 @@ void FlipQueue::Complete(uint64_t request_id) {
 	}
 }
 
-void FlipQueue::WaitForSubmitSlot(VideoOutConfig& cfg, bool on_gpu_thread) {
+bool FlipQueue::WaitForSubmitSlot(VideoOutConfig& cfg, bool on_gpu_thread, size_t capacity,
+                                  uint32_t timeout_us) {
 	Common::LockGuard lock(m_mutex);
 	auto belongs_to_port = [&cfg](const auto& request) { return request.cfg == &cfg; };
-	while (std::count_if(m_requests.begin(), m_requests.end(), belongs_to_port) +
-	           std::count_if(m_cpu_requests.begin(), m_cpu_requests.end(), belongs_to_port) >=
-	       VIDEO_OUT_FLIP_QUEUE_CAPACITY) {
+	auto pending         = [&] {
+		return static_cast<size_t>(
+		    std::count_if(m_requests.begin(), m_requests.end(), belongs_to_port) +
+		    std::count_if(m_cpu_requests.begin(), m_cpu_requests.end(), belongs_to_port));
+	};
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(timeout_us);
+	while (pending() >= capacity) {
 		// Another thread (the title's, recording a SetFlip) waits while the GPU thread prepares and
 		// the video out shows the CPU flips.
 		if (on_gpu_thread && m_requests.empty()) {
 			EXIT("video-out queue is saturated by CPU flips queued behind the current EOP\n");
 		}
-		m_submit_slot_cond_var.Wait(&m_mutex);
+		if (timeout_us == 0) {
+			m_submit_slot_cond_var.Wait(&m_mutex);
+			continue;
+		}
+		const auto now = std::chrono::steady_clock::now();
+		if (now >= deadline) {
+			return false;
+		}
+		const auto left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
+		m_submit_slot_cond_var.WaitFor(&m_mutex,
+		                              static_cast<uint32_t>(std::min<int64_t>(left, 1000000)));
 	}
+	return true;
 }
 
 void FlipQueue::SignalDoneLocked() {
@@ -1989,6 +2020,7 @@ bool FlipQueue::Flip(bool vrr, double now) {
 		r.cfg->flip_status.flipPendingNum--;
 		r.cfg->flip_status.gcQueueNum -= r.source == FlipRequestSource::GpuEop;
 		TriggerVideoOutEvents(*r.cfg, VideoOutEventKind::Flip, reinterpret_cast<void*>(r.flip_arg));
+		r.cfg->vblank_cond.SignalAll();
 		it = m_requests.erase(it);
 	}
 	SignalDoneLocked();
@@ -2232,6 +2264,7 @@ std::list<FlipQueue::Request>::iterator FlipQueue::CompleteDirectLocked(std::lis
 	cfg.direct_shown++;
 	cfg.flip_status.flipPendingNum--;
 	cfg.flip_status.gcQueueNum -= r.source == FlipRequestSource::GpuEop;
+	cfg.vblank_cond.SignalAll();
 	// The buffer it took off the screen: one shown by Kyty's presenter is free now; one shown directly
 	// is still the display's until its IdleNotify.
 	if (previous >= 0 && previous < VIDEO_OUT_BUFFER_NUM_MAX && previous != r.index) {
@@ -3078,10 +3111,21 @@ int VideoOutDriver::SubmitEopFlip(int handle, int index, int flip_mode, int64_t 
 	if (ctx == nullptr) {
 		return VIDEO_OUT_ERROR_INVALID_ADDRESS;
 	}
+	// A title that records a SetFlip keeps the flip until the display shows it; past the submit depth its
+	// thread waits for the display, as it would on a console whose display cannot take it, instead of
+	// queueing frames the display can never catch up with at the title's flip rate.
+	// KYTY_FLIP_SUBMIT_DEPTH=2 turns it on (off by default: the console's own depth is not confirmed yet).
+	static const size_t s_depth = [] {
+		const char* v = std::getenv("KYTY_FLIP_SUBMIT_DEPTH");
+		return v != nullptr && std::strtoul(v, nullptr, 10) >= VIDEO_OUT_FLIP_QUEUE_SUBMIT_DEPTH
+		           ? static_cast<size_t>(std::strtoul(v, nullptr, 10))
+		           : size_t {0};
+	}();
+	size_t capacity = wait_for_slot && s_depth != 0 ? s_depth : VIDEO_OUT_FLIP_QUEUE_CAPACITY;
 	for (;;) {
 		uint64_t  request_id = 0;
 		const int result     = ReserveFlipRequest(*m_impl, handle, index, flip_mode, flip_arg,
-		                                          FlipRequestSource::GpuEop, request_id);
+		                                          FlipRequestSource::GpuEop, request_id, capacity);
 		if (result == OK) {
 			EXIT_IF(request_id == 0);
 			*ctx = EopFlipContext(request_id);
@@ -3095,8 +3139,21 @@ int VideoOutDriver::SubmitEopFlip(int handle, int index, int flip_mode, int64_t 
 		if (result != VIDEO_OUT_ERROR_FLIP_QUEUE_FULL || !wait_for_slot) {
 			return result;
 		}
-		// The title's thread, while it writes a command buffer: the GPU thread drains the queue.
-		WaitForSubmitSlot(handle, false);
+		auto* port = m_impl->Get(handle);
+		if (port == nullptr) {
+			return result;
+		}
+		if (capacity == VIDEO_OUT_FLIP_QUEUE_CAPACITY) {
+			// The API's own limit: wait as before (the GPU thread drains the queue).
+			(void)m_impl->GetFlipQueue().WaitForSubmitSlot(*port, false, capacity);
+			continue;
+		}
+		// The title's thread, while it writes a command buffer. A command buffer that records more flips
+		// than the depth allows has nothing submitted for the display yet, so waiting could not drain it:
+		// after a few frame times the flip goes ahead at the API's limit instead of hanging the title.
+		if (!m_impl->GetFlipQueue().WaitForSubmitSlot(*port, false, capacity, 100000)) {
+			capacity = VIDEO_OUT_FLIP_QUEUE_CAPACITY;
+		}
 	}
 }
 
@@ -3503,15 +3560,112 @@ KYTY_SYSV_ABI int VideoOutSetWindowModeMargins(int handle, int top, int bottom) 
 	return OK;
 }
 
-KYTY_SYSV_ABI int VideoOutLatencyControlWaitBeforeInput(int handle) {
+// Waits until the display is far enough along for the title to read its input. `mode` 0: until fewer than
+// `value` (1 to 16) flips are pending (the count sceVideoOutIsFlipPending returns); `mode` 1: until the
+// flip with flipArg `value` or a later one is on screen. Exactly at that point (one flip fewer than the
+// limit, or that very flip shown), a nonzero `delay_us` also waits until `delay_us` after the shown flip,
+// or until the next flip. `timeout_us`: none waits for ever, 0 does not wait.
+KYTY_SYSV_ABI int VideoOutLatencyControlWaitBeforeInput(int handle, const VideoOutLatencyControlWaitParam* param,
+                                                        const uint32_t* timeout_us) {
 	PRINT_NAME();
-	if (LogFlips()) {
-		VoLog("LatencyControlWaitBeforeInput", handle);
-	}
 
-	[[maybe_unused]] auto* ctx = DriverState().Get(handle);
+	if (param == nullptr) {
+		return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+	}
+	if (param->reserved0 != 0 || param->reserved1 != 0 || param->reserved2 != 0) {
+		return VIDEO_OUT_ERROR_INVALID_VALUE;
+	}
+	auto* ctx = DriverState().Get(handle);
 	if (ctx == nullptr) {
 		return VIDEO_OUT_ERROR_INVALID_HANDLE;
+	}
+	const bool by_arg = param->mode == 1;
+	if (by_arg ? param->value < 0 : (param->mode != 0 || param->value < 1 || param->value > 16)) {
+		return VIDEO_OUT_ERROR_INVALID_VALUE;
+	}
+	if (param->delay_us > 100000 || (timeout_us != nullptr && *timeout_us > 3600000000u)) {
+		return VIDEO_OUT_ERROR_INVALID_VALUE;
+	}
+
+	static std::atomic<uint64_t> s_logged {~uint64_t {0}};
+	const uint64_t               key = (static_cast<uint64_t>(param->mode) << 60u) ^ (static_cast<uint64_t>(param->value) << 32u) ^
+	                     (static_cast<uint64_t>(param->delay_us) << 8u) ^ (timeout_us == nullptr ? 1u : (*timeout_us == 0 ? 2u : 3u));
+	if (s_logged.exchange(key) != key) {
+		std::fprintf(stderr, "vo: LatencyControlWaitBeforeInput mode %u value %" PRId64 " delay %u us timeout %s%u\n", param->mode,
+		             param->value, param->delay_us, timeout_us == nullptr ? "none " : "", timeout_us == nullptr ? 0u : *timeout_us);
+	}
+
+	const uint64_t freq = LibKernel::KernelGetProcessTimeCounterFrequency();
+	auto           us_to_ticks = [freq](uint64_t us) { return us * freq / 1000000u; };
+	auto           ticks_to_us = [freq](uint64_t ticks) {
+		return static_cast<uint32_t>(std::min<uint64_t>(ticks * 1000000u / freq + 1, 1000000u));
+	};
+	// Process time counter deadline: none, or 0 for no wait.
+	const bool     forever  = timeout_us == nullptr;
+	const uint64_t deadline = forever || *timeout_us == 0 ? 0 : LibKernel::KernelGetProcessTimeCounter() + us_to_ticks(*timeout_us);
+	const bool     no_wait  = !forever && *timeout_us == 0;
+	// Sleeps on the port's flip and vblank signal until `until` (0: no limit) or the deadline; false when the
+	// deadline passed.
+	auto wait_signal = [&](uint64_t until) {
+		const uint64_t now = LibKernel::KernelGetProcessTimeCounter();
+		if (deadline != 0 && now >= deadline) {
+			return false;
+		}
+		uint64_t end = deadline;
+		if (until != 0 && (end == 0 || until < end)) {
+			end = until;
+		}
+		if (end == 0) {
+			ctx->vblank_cond.Wait(&ctx->mutex);
+		} else if (end > now) {
+			ctx->vblank_cond.WaitFor(&ctx->mutex, ticks_to_us(end - now));
+		}
+		return true;
+	};
+
+	Common::LockGuard lock(ctx->mutex);
+	if (LogFlips()) {
+		VoLog("LatencyControlWaitBeforeInput enter", ctx->flip_status.flipPendingNum, ctx->flip_status.flipArg,
+		      static_cast<int64_t>(ctx->flip_status.count));
+	}
+	for (;;) {
+		if (!ctx->opened) {
+			return VIDEO_OUT_ERROR_INVALID_HANDLE;
+		}
+		const auto&   st      = ctx->flip_status;
+		const int64_t shown   = static_cast<int32_t>(st.flipArg);
+		const int64_t pending = st.flipPendingNum;
+		const bool    reached = by_arg ? shown >= param->value : pending < param->value;
+		if (!reached) {
+			if (no_wait || !wait_signal(0)) {
+				return VIDEO_OUT_ERROR_TIMED_OUT;
+			}
+			continue;
+		}
+		const bool at_limit = by_arg ? shown == param->value : pending == param->value - 1;
+		if (!at_limit || param->delay_us == 0 || st.count == 0) {
+			break;
+		}
+		const uint64_t until = st.processTimeCounter + us_to_ticks(param->delay_us);
+		const uint64_t now   = LibKernel::KernelGetProcessTimeCounter();
+		if (until <= now) {
+			break;
+		}
+		if (no_wait || (deadline != 0 && deadline <= now)) {
+			return VIDEO_OUT_ERROR_TIMED_OUT;
+		}
+		// Until the delay ends or the next flip is shown, whichever comes first.
+		const uint64_t count = st.count;
+		while (ctx->opened && ctx->flip_status.count == count && LibKernel::KernelGetProcessTimeCounter() < until) {
+			if (!wait_signal(until)) {
+				return VIDEO_OUT_ERROR_TIMED_OUT;
+			}
+		}
+		break;
+	}
+	if (LogFlips()) {
+		VoLog("LatencyControlWaitBeforeInput exit", ctx->flip_status.flipPendingNum, ctx->flip_status.flipArg,
+		      static_cast<int64_t>(ctx->flip_status.count));
 	}
 
 	return OK;
