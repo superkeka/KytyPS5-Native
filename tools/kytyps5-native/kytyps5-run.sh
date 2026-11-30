@@ -92,7 +92,12 @@ if [ "$KEEP_STEAM" = 0 ] && [ -z "${KYTYPS5_DETACHED:-}" ] && steam_unit_active;
 	systemctl --user reset-failed "$unit" 2>/dev/null
 	# The unit takes the lock itself: let it go here.
 	exec 9>&-
-	exec systemd-run --user --collect --quiet --unit="$unit" -E KYTYPS5_DETACHED=1 -E DISPLAY="$DISPLAY" \
+	# MemorySwapMax=0: the emulator's own memory (heaps, thread stacks, the guest program) stays in RAM, as a
+	# console never pages them out; swapped, each touch was a 0.1-0.25 ms disk read on a game thread. The page
+	# cache stays reclaimable. KYTYPS5_SWAP=1 lets it swap again.
+	swap=MemorySwapMax=0
+	[ "${KYTYPS5_SWAP:-0}" = 1 ] && swap=MemorySwapMax=infinity
+	exec systemd-run --user --collect --quiet --unit="$unit" -p "$swap" -E KYTYPS5_DETACHED=1 -E DISPLAY="$DISPLAY" \
 		-E KYTYPS5_ROOT_DISPLAY="$KYTYPS5_ROOT_DISPLAY" -E HOME="$HOME" "$0" "$@"
 fi
 
