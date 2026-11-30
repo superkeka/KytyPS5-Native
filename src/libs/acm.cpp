@@ -1,6 +1,8 @@
 #include "libs/acm.h"
 
 #include "common/assert.h"
+#include "common/deviceThread.h"
+#include "common/threads.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 
@@ -13,6 +15,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <pthread.h>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -477,6 +480,11 @@ static void acm_conv_flush() {
 static bool acm_batch_done(AcmBatchId batch) { return static_cast<int32_t>(acm_work().done - batch) >= 0; }
 
 static void acm_worker() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
+	pthread_setname_np(pthread_self(), "kyty-acm");
+#endif
+	Common::Thread::RunAtTopClock("KYTY_UCLAMP");
+	Common::Thread::RunAsDevice("KYTY_AUDIO_RT");
 	for (;;) {
 		AcmBatchWork work;
 		{
