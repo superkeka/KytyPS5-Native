@@ -51,8 +51,9 @@ public:
 	static constexpr uint32_t kSlots     = 128;
 	// The last bytes of the IB buffer are a scratch area the IB itself may write into (pipeline
 	// statistics samples); IBs must stay below it.
-	// 4 KiB of scratch slots, then two 32 KiB rings of GPU clock pairs (Pm4Translator::SetGpuTimes).
-	static constexpr uint64_t kScratchSize = 4096 + 65536;
+	// 4 KiB of scratch slots, then five 32 KiB rings of GPU clock pairs (Pm4Translator::SetGpuTimes): the gfx ring's
+	// buffers, waits and what follows its waits, the ACBs' buffers and waits.
+	static constexpr uint64_t kScratchSize = 4096 + 163840;
 	static constexpr uint64_t kSlotSize    = ((kIbSize - kScratchSize) / kSlots) & ~0xfffull;
 	// CP register shadowing's buffer S (Pm4Translator::SetCpShadow) in the gap between the last slot and the
 	// scratch area: the IB buffer is uncached for the GPU, CPU-mapped and in every CS's BO list, and no write of
@@ -640,7 +641,8 @@ public:
 		const uint32_t slot = slots[0];
 		__sync_synchronize();
 
-		if (std::getenv("KYTY_NATIVE_GPU_KFD_TRACE") != nullptr && m_trace_submits < 24) {
+		static const bool kfd_trace = std::getenv("KYTY_NATIVE_GPU_KFD_TRACE") != nullptr; // per submission: read once
+		if (kfd_trace && m_trace_submits < 24) {
 			m_trace_submits++;
 			std::fprintf(stderr, "submit: ip %u ring %u, %zu dwords, slot %u, %s\n", target.ip_type, target.ring, ib.size(), slot,
 			             Queue(target) != nullptr && m_async ? "KFD queue" : "CS");
