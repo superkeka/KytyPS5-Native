@@ -190,7 +190,7 @@ notice() {
 # amdgpu (bc250_gfx_queues) brings its own queue options; GTT and the scheduler still count.
 for dev in /sys/class/drm/card*/device; do
 	case "$(cat "$dev/vendor" 2>/dev/null):$(cat "$dev/device" 2>/dev/null)" in
-	0x1002:0x13fe | 0x1002:0x13da)
+	0x1002:0x13fe | 0x1002:0x13da | 0x1002:0x13fc)
 		param() { cat "/sys/module/amdgpu/parameters/$1" 2>/dev/null; }
 		off=""
 		# The limit ttm runs with: a command line can hold ttm.pages_limit twice and the last one wins.
