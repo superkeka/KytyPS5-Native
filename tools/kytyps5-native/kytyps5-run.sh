@@ -58,7 +58,7 @@ fi
 # Patches switched on in the Decky plugin. Kyty stops a game given patches for another version of
 # it (the game was updated since): then they are left out.
 PATCH_ARGS=()
-PATCH=$CONFIG/patches/$TITLE.json
+PATCH=$CONFIG/_Patches/$TITLE.json
 if [ -f "$PATCH" ]; then
 	version_of() { grep -o "\"$1\" *: *\"[^\"]*\"" | head -1 | sed 's/.*"\([^"]*\)"$/\1/'; }
 	game_version=$(printf '%s' "$PARAM" | version_of contentVersion)
