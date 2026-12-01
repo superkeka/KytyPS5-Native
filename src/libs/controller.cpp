@@ -208,6 +208,10 @@ static std::array<std::unique_ptr<GameController>, Config::MAX_PLAYERS> g_specia
 // goes to the file as a line "<process time, us> <player> B <button> <down> | A <axis> <value> | R <x> <y> |
 // T <finger> <down> <x> <y>". KYTY_PAD_REPLAY=<file> feeds such a file back from PadInit on, each event at its
 // process time plus KYTY_PAD_REPLAY_SHIFT_MS, as host input next to the real pads: a run driven as it was recorded.
+// While KYTY_PAD_REPLAY plays, only its events reach the players: a connected pad's own events (an idle stick
+// reports its jitter hundreds of times a second) would overwrite the replayed axes and buttons.
+static std::atomic<bool> g_pad_replay_live {false};
+
 static void PadRecord(int player, const char* format, ...) {
 	static std::mutex  mutex;
 	static std::FILE*  file = [] {
@@ -653,6 +657,9 @@ void GameController::AddState() {
 }
 
 void GameController::Button(int id, uint32_t button, bool down) {
+	if (id != HOST_INPUT_CONTROLLER_ID && g_pad_replay_live) {
+		return;
+	}
 	Common::LockGuard lock(m_mutex);
 
 	// Keyboard events are routed to the configured player's port.
@@ -667,6 +674,9 @@ void GameController::Button(int id, uint32_t button, bool down) {
 }
 
 void GameController::Axis(int id, Controller::Axis axis, int value) {
+	if (id != HOST_INPUT_CONTROLLER_ID && g_pad_replay_live) {
+		return;
+	}
 	Common::LockGuard lock(m_mutex);
 
 	if (m_active_id == id || id == HOST_INPUT_CONTROLLER_ID) {
@@ -701,6 +711,9 @@ void GameController::Axis(int id, Controller::Axis axis, int value) {
 }
 
 void GameController::RightStick(int id, int x, int y) {
+	if (id != HOST_INPUT_CONTROLLER_ID && g_pad_replay_live) {
+		return;
+	}
 	Common::LockGuard lock(m_mutex);
 
 	if (m_active_id == id || id == HOST_INPUT_CONTROLLER_ID) {
@@ -718,6 +731,9 @@ void GameController::RightStick(int id, int x, int y) {
 }
 
 void GameController::TouchPad(int id, int finger, bool down, float x, float y, bool click) {
+	if (id != HOST_INPUT_CONTROLLER_ID && g_pad_replay_live) {
+		return;
+	}
 	if (finger < 0 || finger >= 2) {
 		return;
 	}
@@ -1377,7 +1393,8 @@ static void PadReplayStart() {
 				std::fprintf(stderr, "pad: replay file %s not readable\n", path.c_str());
 				return;
 			}
-			std::fprintf(stderr, "pad: replaying input from %s (shift %lld ms)\n", path.c_str(), static_cast<long long>(shift_us / 1000));
+			std::fprintf(stderr, "pad: replaying input from %s (shift %lld ms); connected pads are ignored until it ends\n", path.c_str(), static_cast<long long>(shift_us / 1000));
+			g_pad_replay_live = true;
 			std::string line;
 			uint32_t    events = 0;
 			while (std::getline(in, line)) {
@@ -1423,6 +1440,7 @@ static void PadReplayStart() {
 				}
 				events++;
 			}
+			g_pad_replay_live = false;
 			std::fprintf(stderr, "pad: replay done, %u events\n", events);
 		}).detach();
 	});

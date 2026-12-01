@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_NATIVE_GPU_NATIVEPM4_H_
 
 #include <array>
+#include <atomic>
 #include <string>
 #include <bit>
 #include <bitset>
@@ -527,6 +528,7 @@ struct DrawRecord {
 	uint64_t indirect  = 0;
 	uint32_t ud_hash   = 0; // FNV of the PS (or compute) user data
 	uint32_t gs_hash   = 0; // FNV of the GS user data
+	uint32_t ud[16] {};     // the first PS (or compute) user-data registers
 };
 
 // A draw or dispatch whose resources point into the range given to SetFindRange: directly from a
@@ -768,12 +770,42 @@ struct SourcePiece {
 };
 // `pieces`, when given, gets where each stretch of `out` came from; `marks`, where in `out` each buffer the
 // top level calls or chains to begins and ends (the title's own segments of the command buffer).
+// KYTY_CMD_TRAP (nativeShadow.cpp, diagnostics): the command memory FlattenIndirectBuffers reads.
+bool CmdTrapOn();
+void CmdTrapNote(uint64_t va, uint64_t bytes);
 bool FlattenIndirectBuffers(std::span<const uint32_t> in, std::vector<uint32_t>* out, std::string* why = nullptr,
                             std::vector<SourcePiece>* pieces = nullptr, std::vector<uint32_t>* marks = nullptr);
+// KYTY_NATIVE_GPU_STALE_CHECK=MS (diagnostics): FlattenIndirectBuffers keeps what it took from guest memory and reads it
+// again MS ms later through `reader` (bytes copied), logging what the title changed in between.
+using StaleCheckReader = uint64_t (*)(uint64_t va, void* dst, uint64_t bytes);
+void SetStaleCheckReader(StaleCheckReader reader);
+bool StaleCheckOn();
+// Where the CP would stop in a graphics buffer: at a REWIND of its top level the title has not set valid yet
+// (`next` == nullptr: the buffer runs up to `at`, the rest from `at` on once the REWIND is valid), or at an
+// INDIRECT_BUFFER of its top level to a buffer that stops so (`next`, `next_size`: its target, which runs after
+// `at`; `call`: the CP comes back after it to the dwords behind the packet, else it was a chain and does not).
+// False when it runs through, or when the stop is inside a COND_EXEC's range (inlining then waits for it).
+struct RewindStop {
+	uint32_t        at        = 0;
+	const uint32_t* next      = nullptr;
+	uint32_t        next_size = 0;
+	bool            call      = false;
+	// A stop in a buffer the top one chains to: the buffer runs, chains included, up to `deep` (SetFlattenStop), and
+	// the rest is `deep_size` dwords from `deep`, which start with the REWIND (or the call that reaches one).
+	const uint32_t* deep      = nullptr;
+	uint32_t        deep_size = 0;
+};
+bool FindRewindStop(std::span<const uint32_t> in, RewindStop* out);
+// The calling thread's inlining ends where the top level's chain reaches `at` (RewindStop::deep); nullptr: no stop.
+void SetFlattenStop(const uint32_t* at);
 // A line in `f` for each always-taken AgcCbBranch (COND_INDIRECT_BUFFER) FlattenIndirectBuffers inlines as a call, once
 // per branch, target and tail: where the target ends (a chain back to the parent's tail, elsewhere, none) and what the
 // parent runs after it. nullptr: KYTY_NATIVE_GPU_LOG_BRANCHES=1 decides (to stderr; off by default). Logging only.
 void SetFlattenBranchLog(std::FILE* f);
+
+// The inlining's waits for a REWIND's valid bit (WaitRewindValid): how many, their time and the longest, in us.
+extern std::atomic<uint64_t> g_flatten_rewind_waits, g_flatten_rewind_us, g_flatten_rewind_max_us;
+extern std::atomic<double>   g_flatten_rewind_seen; // CLOCK_MONOTONIC s when the last waited-on REWIND was seen valid
 
 // What the backend knows about labels beyond the buffer being translated.
 class LabelOracle {
@@ -879,6 +911,8 @@ struct Pm4TranslateResult {
 	std::vector<FindHit>          find_hits;      // references into the SetFindRange range
 	std::vector<LodBankScan>      lod_scans;      // SetLodBankScan: one per GET_LOD_STATS packet
 	std::vector<uint32_t>         display_copies; // SetDisplayCopies: the flips (their interrupt contexts) with a copy pass
+	// SetDrawLog: the flips this buffer raises (kernel interrupt contexts, bit 27) and draw_log's size at each.
+	std::vector<std::pair<uint32_t, uint32_t>> flip_marks;
 	struct UnmetWait {
 		uint64_t addr;
 		uint64_t ref;
@@ -1123,15 +1157,18 @@ public:
 	void SetDirectRuns(uint32_t min_dw) { m_direct_min_dw = min_dw; }
 	void SetSource(std::vector<SourcePiece> source) { m_source = std::move(source); }
 
-	// GPU timing (KYTY_NATIVE_GPU_FLIP_TRACE): each gfx buffer is bracketed by GPU clocks (the micro
-	// engine at its start, end of pipe at its end) in `span_va`, each GPU wait by two micro-engine
-	// clocks in `wait_va`; each is a ring of `pairs` 16-byte (begin, end) pairs, used in order.
-	// GpuTimesNext says how many pairs of each ring were handed out so far. 0 turns it off.
-	void SetGpuTimes(uint64_t span_va, uint64_t wait_va, uint32_t pairs) {
-		m_time_span_va = span_va;
-		m_time_wait_va = wait_va;
+	// GPU timing (KYTY_NATIVE_GPU_FLIP_TRACE): each buffer is bracketed by GPU clocks (the micro engine,
+	// or MEC on a compute ring, at its start, end of pipe at its end) in `span_va`, each GPU wait by two
+	// clocks of the engine in `wait_va`; each is a ring of `pairs` 16-byte (begin, end) pairs, used in
+	// order. GpuTimesNext says how many pairs of each ring were handed out so far. 0 turns it off.
+	// `after_va` (0: none): a third ring, indexed as the waits, of (right after the wait, past Kyty's packets behind it).
+	void SetGpuTimes(uint64_t span_va, uint64_t wait_va, uint32_t pairs, uint64_t after_va = 0) {
+		m_time_span_va  = span_va;
+		m_time_wait_va  = wait_va;
+		m_time_after_va = after_va;
 		m_time_pairs   = pairs;
 		m_time_wait_info.assign(pairs, {});
+		m_time_span_info.assign(pairs, {});
 	}
 	[[nodiscard]] uint64_t GpuSpansNext() const { return m_time_spans; }
 	[[nodiscard]] uint64_t GpuWaitsNext() const { return m_time_waits; }
@@ -1144,6 +1181,12 @@ public:
 		bool     met   = false;
 	};
 	[[nodiscard]] const GpuWaitInfo& GpuWait(uint64_t i) const { return m_time_wait_info[i % m_time_pairs]; }
+	// The timed GPU waits inside the `i`th timed buffer: wait pairs [waits_from, waits_to).
+	struct GpuSpanInfo {
+		uint64_t waits_from = 0;
+		uint64_t waits_to   = 0;
+	};
+	[[nodiscard]] const GpuSpanInfo& GpuSpan(uint64_t i) const { return m_time_span_info[i % m_time_pairs]; }
 
 	// Lets DMA_DATA read or write GDS and RELEASE_MEM write GDS data: when every submission owns a GDS partition
 	// (NativeSubmitter::HasGds, 48 KiB in every mode unless KYTY_NATIVE_GPU_GDS=0), as the PS5's jobs do; without one
@@ -1381,6 +1424,9 @@ private:
 	RegFile                      m_cx_defaults; // what a context clear restores (the seeded defaults)
 	RegFile                      m_saved_cx;    // context pushed by an Agc context-state push
 	bool                         m_cx_pushed = false;
+	// A push a title's COND_EXEC range left open: pushed only where the CP ran that range, so where its flag was set
+	// (the translator's push_cond, 0 when the push state is the same either way).
+	uint64_t                     m_push_cond = 0;
 	RegFile                      m_sh; // SH registers (SET_SH_REG space)
 	RegFile                      m_uc; // whitelisted UCONFIG registers
 	Pm4CpDrawState               m_cp; // CP draw state where the next DCB starts
@@ -1409,10 +1455,12 @@ private:
 	uint32_t                     m_direct_min_dw  = 0;
 	uint64_t                     m_time_span_va   = 0;
 	uint64_t                     m_time_wait_va   = 0;
+	uint64_t                     m_time_after_va  = 0;
 	uint32_t                     m_time_pairs     = 0;
 	uint64_t                     m_time_spans     = 0;
 	uint64_t                     m_time_waits     = 0;
 	std::vector<GpuWaitInfo>     m_time_wait_info;
+	std::vector<GpuSpanInfo>     m_time_span_info;
 	std::vector<SourcePiece>     m_source;
 	uint64_t                     m_fence_va       = 0;
 	uint64_t                     m_exit_abort_va  = 0; // SetExitGuard

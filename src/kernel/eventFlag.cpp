@@ -1,14 +1,19 @@
 #include "kernel/eventFlag.h"
 #include "kernel/longWait.h"
+#include "kernel/waitSlot.h"
 
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
-#include "common/timer.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
+
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <vector>
 
 namespace Libs::LibKernel::EventFlag {
 
@@ -40,15 +45,52 @@ public:
 	}
 
 private:
-	enum class Status { Set, Canceled, Deleted };
+	// A thread in Wait, on its own stack, in m_waiters while it sleeps. Set releases only the waiters whose condition
+	// the new bits meet, in the order they came, and hands each its result there: the bits as they were when it was
+	// released, its clear mode applied before the next waiter is looked at (as the console's kernel does). Waking every
+	// waiter on every Set had a title's eight job threads, each waiting for its own bits, wake some 12,000 times a
+	// second each to find nothing, about six of the BC-250's twelve hardware threads (a title, 2026-11-27).
+	// A released waiter returns without the lock (WaitSlot).
+	struct Waiter {
+		uint64_t bits;
+		WaitMode wait_mode;
+		ClearMode clear_mode;
+		Result   result      = Result::Ok;
+		uint64_t result_bits = 0;
+		WaitSlot slot;
+	};
 
-	Common::Mutex   m_mutex;
-	Common::CondVar m_cond_var;
-	Status          m_status          = Status::Set;
-	int             m_waiting_threads = 0;
-	std::string     m_name;
-	bool            m_single_thread = false;
-	uint64_t        m_bits          = 0;
+	static bool Met(uint64_t bits, WaitMode wait_mode, uint64_t value) {
+		return (wait_mode == WaitMode::And && (value & bits) == bits) || (wait_mode == WaitMode::Or && (value & bits) != 0);
+	}
+
+	static uint64_t Cleared(ClearMode clear_mode, uint64_t bits, uint64_t value) {
+		switch (clear_mode) {
+			case ClearMode::All: return 0;
+			case ClearMode::Bits: return value & ~bits;
+			case ClearMode::None: break;
+		}
+		return value;
+	}
+
+	void ReleaseMet(uint64_t set_bits);
+	void ReleaseAll(Result result);
+	void RemoveWaiter(Waiter* waiter);
+
+	// m_bits changes only in single atomic steps, each the whole of one call's effect, so that a Set that found no
+	// waiter can store its bits without the lock. Everything else takes m_mutex, and every holder of it first releases
+	// the waiters such a Set's bits meet (ReleaseMet(0)), so they come before what the holder does next.
+	std::mutex           m_mutex;
+	std::vector<Waiter*> m_waiters;
+	std::vector<Waiter*> m_releasing;
+	// Threads in Wait from before they read the bits until they leave m_waiters; a Set reads it after it stored its
+	// bits, a Wait counts itself before it reads them, so one of the two sees the other.
+	std::atomic<int> m_num_waiters {0};
+	// Threads in Wait that may still touch the object; the destructor waits for them.
+	std::atomic<int>      m_inside {0};
+	std::string           m_name;
+	bool                  m_single_thread = false;
+	std::atomic<uint64_t> m_bits {0};
 };
 
 namespace {
@@ -79,161 +121,176 @@ EventFlagWaitMode DecodeEventFlagWaitMode(uint32_t wait_mode) {
 
 } // namespace
 
-KernelEventFlagPrivate::~KernelEventFlagPrivate() {
-	Common::LockGuard lock(m_mutex);
 
-	while (m_status != Status::Set) {
-		m_mutex.Unlock();
-		Common::Thread::SleepMicro(10);
-		m_mutex.Lock();
+// Under m_mutex: Set's `set_bits` (none for a holder that only settles a Set made without the lock) and the waiters
+// they release, in order, each one's clear mode applied before the next is looked at, stored in one step.
+void KernelEventFlagPrivate::ReleaseMet(uint64_t set_bits) {
+	uint64_t old = m_bits.load();
+	for (;;) {
+		uint64_t value = old | set_bits;
+		m_releasing.clear();
+		for (auto* w: m_waiters) {
+			if (value == 0) {
+				break;
+			}
+			if (Met(w->bits, w->wait_mode, value)) {
+				w->result_bits = value;
+				m_releasing.push_back(w);
+				value = Cleared(w->clear_mode, w->bits, value);
+			}
+		}
+		if (value == old || m_bits.compare_exchange_strong(old, value)) {
+			break;
+		}
 	}
+	if (m_releasing.empty()) {
+		return;
+	}
+	size_t next = 0;
+	size_t kept = 0;
+	for (auto* w: m_waiters) {
+		if (next < m_releasing.size() && m_releasing[next] == w) {
+			next++;
+		} else {
+			m_waiters[kept++] = w;
+		}
+	}
+	m_waiters.resize(kept);
+	m_num_waiters.fetch_sub(static_cast<int>(m_releasing.size()));
+	for (auto* w: m_releasing) {
+		w->result = Result::Ok;
+		w->slot.Release();
+	}
+	m_releasing.clear();
+}
 
-	m_status = Status::Deleted;
+// Under m_mutex: every waiter leaves with `result` and the bits (a cancel, a delete).
+void KernelEventFlagPrivate::ReleaseAll(Result result) {
+	const uint64_t bits = m_bits.load();
+	auto           waiters = std::move(m_waiters);
+	m_waiters.clear();
+	m_num_waiters.fetch_sub(static_cast<int>(waiters.size()));
+	for (auto* w: waiters) {
+		w->result      = result;
+		w->result_bits = bits;
+		w->slot.Release();
+	}
+}
 
-	m_cond_var.SignalAll();
+void KernelEventFlagPrivate::RemoveWaiter(Waiter* waiter) {
+	std::erase(m_waiters, waiter);
+	m_num_waiters.fetch_sub(1);
+}
 
-	while (m_waiting_threads > 0) {
-		m_mutex.Unlock();
+KernelEventFlagPrivate::~KernelEventFlagPrivate() {
+	{
+		std::lock_guard lock(m_mutex);
+		ReleaseMet(0);
+		ReleaseAll(Result::Deleted);
+	}
+	while (m_inside.load(std::memory_order_acquire) > 0) {
 		Common::Thread::SleepMicro(10);
-		m_mutex.Lock();
 	}
 }
 
 KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitMode wait_mode,
                                                             ClearMode clear_mode, uint64_t* result,
                                                             uint32_t* ptr_micros) {
-	Common::LockGuard lock(m_mutex);
+	const bool     infinitely = (ptr_micros == nullptr);
+	const uint32_t micros     = (infinitely ? 0 : *ptr_micros);
+	const auto     start      = std::chrono::steady_clock::now();
 
-	uint32_t micros     = 0;
-	bool     infinitely = true;
-	if (ptr_micros != nullptr) {
-		micros     = *ptr_micros;
-		infinitely = false;
-	}
+	Waiter waiter {bits, wait_mode, clear_mode};
 
-	uint32_t      elapsed = 0;
-	Common::Timer t;
+	{
+		std::lock_guard lock(m_mutex);
 
-	auto update_timeout = [&]() {
-		if (ptr_micros != nullptr) {
-			*ptr_micros = (elapsed >= micros ? 0 : micros - elapsed);
+		if (m_single_thread && !m_waiters.empty()) {
+			return Result::AlreadyWaiting;
 		}
-	};
 
-	if (m_single_thread && m_waiting_threads > 0) {
-		return Result::AlreadyWaiting;
-	}
+		m_num_waiters.fetch_add(1);
+		ReleaseMet(0);
 
-	while (!((wait_mode == WaitMode::And && (m_bits & bits) == bits) ||
-	         (wait_mode == WaitMode::Or && (m_bits & bits) != 0))) {
-		if ((elapsed >= micros && !infinitely)) {
-			if (result != nullptr) {
-				*result = m_bits;
+		// Met already: the bits are taken with the clear mode applied, in one step.
+		uint64_t value = m_bits.load();
+		while (Met(bits, wait_mode, value)) {
+			if (m_bits.compare_exchange_weak(value, Cleared(clear_mode, bits, value))) {
+				m_num_waiters.fetch_sub(1);
+				if (result != nullptr) {
+					*result = value;
+				}
+				return Result::Ok;
 			}
-			update_timeout();
+		}
+
+		if (!infinitely && micros == 0) {
+			m_num_waiters.fetch_sub(1);
+			if (result != nullptr) {
+				*result = value;
+			}
+			*ptr_micros = 0;
 			return Result::TimedOut;
 		}
 
-		m_waiting_threads++;
+		m_waiters.push_back(&waiter);
+		m_inside.fetch_add(1, std::memory_order_relaxed);
+	}
 
-		if (infinitely) {
-			m_cond_var.Wait(&m_mutex);
-		} else {
-			m_cond_var.WaitFor(&m_mutex, micros - elapsed);
-		}
-
-		m_waiting_threads--;
-
-		elapsed = static_cast<uint32_t>(t.GetTimeS() * 1000000.0);
-
-		switch (m_status) {
-			case Status::Canceled:
-				if (result != nullptr) {
-					*result = m_bits;
-				}
-				update_timeout();
-				return Result::Canceled;
-			case Status::Deleted:
-				if (result != nullptr) {
-					*result = m_bits;
-				}
-				update_timeout();
-				return Result::Deleted;
-			case Status::Set: break;
+	if (!WaitForRelease(&waiter.slot, infinitely, micros, start)) {
+		std::lock_guard lock(m_mutex);
+		// A Set may have released it since, or stored bits that do.
+		ReleaseMet(0);
+		if (!waiter.slot.Released()) {
+			RemoveWaiter(&waiter);
+			waiter.result      = Result::TimedOut;
+			waiter.result_bits = m_bits.load();
 		}
 	}
 
 	if (result != nullptr) {
-		*result = m_bits;
+		*result = waiter.result_bits;
 	}
-	update_timeout();
-
-	switch (clear_mode) {
-		case ClearMode::All: m_bits = 0; break;
-		case ClearMode::Bits: m_bits &= ~bits; break;
-		case ClearMode::None: break;
+	if (ptr_micros != nullptr) {
+		const uint32_t elapsed = WaitElapsedMicros(start);
+		*ptr_micros            = (elapsed >= micros ? 0 : micros - elapsed);
 	}
-
-	return Result::Ok;
+	const Result ret = waiter.result;
+	m_inside.fetch_sub(1, std::memory_order_release);
+	return ret;
 }
 
 void KernelEventFlagPrivate::Set(uint64_t bits) {
-	Common::LockGuard lock(m_mutex);
-
-	EXIT_NOT_IMPLEMENTED(m_status == Status::Deleted);
-
-	while (m_status != Status::Set) {
-		m_mutex.Unlock();
-		Common::Thread::SleepMicro(10);
-		m_mutex.Lock();
+	// No one waits: the bits are stored without the lock. A Wait that counts itself meanwhile sees them, or is
+	// released by them in its first look under the lock, before anything else is done there.
+	if (m_num_waiters.load() == 0) {
+		m_bits.fetch_or(bits);
+		if (m_num_waiters.load() == 0) {
+			return;
+		}
+		bits = 0;
 	}
 
-	m_bits |= bits;
-
-	m_cond_var.SignalAll();
+	std::lock_guard lock(m_mutex);
+	ReleaseMet(bits);
 }
 
 void KernelEventFlagPrivate::Clear(uint64_t bits) {
-	Common::LockGuard lock(m_mutex);
-
-	EXIT_NOT_IMPLEMENTED(m_status == Status::Deleted);
-
-	while (m_status != Status::Set) {
-		m_mutex.Unlock();
-		Common::Thread::SleepMicro(10);
-		m_mutex.Lock();
-	}
-
-	m_bits &= bits;
+	std::lock_guard lock(m_mutex);
+	ReleaseMet(0);
+	m_bits.fetch_and(bits);
 }
 
 void KernelEventFlagPrivate::Cancel(uint64_t bits, int* num_waiting_threads) {
-	Common::LockGuard lock(m_mutex);
-
-	EXIT_NOT_IMPLEMENTED(m_status == Status::Deleted);
-
-	while (m_status != Status::Set) {
-		m_mutex.Unlock();
-		Common::Thread::SleepMicro(10);
-		m_mutex.Lock();
-	}
+	std::lock_guard lock(m_mutex);
+	ReleaseMet(0);
 
 	if (num_waiting_threads != nullptr) {
-		*num_waiting_threads = m_waiting_threads;
+		*num_waiting_threads = static_cast<int>(m_waiters.size());
 	}
 
-	m_status = Status::Canceled;
-	m_bits   = bits;
-
-	m_cond_var.SignalAll();
-
-	while (m_waiting_threads > 0) {
-		m_mutex.Unlock();
-		Common::Thread::SleepMicro(10);
-		m_mutex.Lock();
-	}
-
-	m_status = Status::Set;
+	m_bits.store(bits);
+	ReleaseAll(Result::Canceled);
 }
 
 int KYTY_SYSV_ABI KernelCreateEventFlag(KernelEventFlag* ef, const char* name, uint32_t attr,

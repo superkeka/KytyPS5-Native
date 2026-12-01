@@ -35,6 +35,12 @@ KYTY_DIR = os.path.join(SHARE, "kyty")
 CONFIG_DIR = os.path.join(HOME, ".config/KytyPS5-Native")
 SETTINGS = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
 ART_CACHE = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "art")
+# The release channels: stable (the latest release, from main) and nightly (prereleases from dev,
+# tagged nightly-YYYY-MM-DD-<sha>). Kyty and the plugin update from the channel set in the settings.
+CHANNELS = ("stable", "nightly")
+NIGHTLY_PREFIX = "nightly-"
+# The Kyty an install replaced, one copy: rollback_kyty swaps it back.
+KYTY_PREV = KYTY_DIR + ".prev"
 # Present (holding the release tag) while a newer release is out: the launch wrapper has Kyty say so
 # when a game starts.
 UPDATE_FLAG = os.path.join(CONFIG_DIR, "update-available")
@@ -59,6 +65,11 @@ PRESENT_MODES = ("Mailbox", "Fifo")
 # While a game runs the wrapper turns Decky's plugins off (kytyps5-decky.py). The names of the ones to leave on, a
 # line each (a * line: all of them); this plugin is always left on.
 KEEP_PLUGINS = os.path.join(CONFIG_DIR, "keep-plugins")
+# The refresh rate Kyty gives the games, in Hz (--vblank-frequency): vblank-default for every game and, for
+# a game, vblank/<title id>, which wins. 60 is Kyty's default.
+VBLANK_DEFAULT = os.path.join(CONFIG_DIR, "vblank-default")
+VBLANK_DIR = os.path.join(CONFIG_DIR, "vblank")
+VBLANK_RATES = ("60", "90", "120")
 PATCH_CACHE = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "patches")
 PATCH_SOURCE = "https://raw.githubusercontent.com/TeeKay87/HEN-Cheats-Collection/master/cheats/"
 # Sony's PS5 boot and shutdown animations: not ours to ship, fetched from where fans host them.
@@ -229,6 +240,49 @@ def _helper_missing():
 
 def _game_running():
     return _run("pgrep", "-x", "kyty_emulator")[0] == 0
+
+
+def _channel():
+    c = _load().get("channel")
+    return c if c in CHANNELS else "stable"
+
+
+def _tag_channel(tag):
+    return "nightly" if tag.startswith(NIGHTLY_PREFIX) else "stable" if tag else ""
+
+
+def _release_info(rel):
+    assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
+    kyty = next((u for n, u in assets.items() if n.endswith("-Linux-x86_64.tar.gz")), "")
+    plugin = next((u for n, u in assets.items() if n.endswith("-Decky.zip")), "")
+    return {"tag": rel.get("tag_name", ""), "kyty_url": kyty, "plugin_url": plugin}
+
+
+def _fetch_release(channel):
+    """The newest release of the channel: stable is GitHub's latest release, nightly the newest
+    prerelease tagged nightly-."""
+    if channel != "nightly":
+        return _release_info(json.loads(_get(f"https://api.github.com/repos/{REPO}/releases/latest")))
+    rels = json.loads(_get(f"https://api.github.com/repos/{REPO}/releases?per_page=30"))
+    rels = [r for r in rels if r.get("prerelease") and not r.get("draft")
+            and r.get("tag_name", "").startswith(NIGHTLY_PREFIX)]
+    if not rels:
+        raise RuntimeError("no nightly release")
+    rels.sort(key=lambda r: r.get("published_at") or r.get("created_at") or "", reverse=True)
+    return _release_info(rels[0])
+
+
+def _update_flag(tag, newer):
+    try:
+        if newer:
+            _mkdir_user(CONFIG_DIR)
+            with open(UPDATE_FLAG, "w") as f:
+                f.write(tag + "\n")
+            _chown(UPDATE_FLAG)
+        elif os.path.exists(UPDATE_FLAG):
+            os.remove(UPDATE_FLAG)
+    except OSError as e:
+        decky.logger.error("update flag: %s", e)
 
 
 # --- kernel ---------------------------------------------------------------------------------------
@@ -675,6 +729,33 @@ def _present_mode(tid):
     return word if word in PRESENT_MODES + ("Immediate",) else PRESENT_MODES[0]
 
 
+def _vblank_read(path):
+    """The refresh rate in this file, or None when there is none (or it is not one of the rates)."""
+    try:
+        with open(path) as f:
+            word = "".join(f.readline().split())
+    except OSError:
+        return None
+    return word if word in VBLANK_RATES else None
+
+
+def _vblank_write(path, rate):
+    """The file the wrapper reads; none when rate is None."""
+    if rate is None:
+        if os.path.lexists(path):
+            os.remove(path)
+        return
+    _mkdir_user(os.path.dirname(path))
+    tmp = path + ".tmp"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    # Root writes in the user's folder: never through a link put there.
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644), "w") as f:
+        f.write(rate + "\n")
+    os.replace(tmp, path)
+    os.lchown(path, *_ids())
+
+
 def _present_mode_write(tid, mode):
     """The file the wrapper reads; none for the default."""
     path = os.path.join(PRESENT_DIR, tid)
@@ -1050,6 +1131,9 @@ class Plugin:
             "kyty_dir": KYTY_DIR,
             "runner": os.path.join(KYTY_DIR, "kytyps5-run.sh"),
             "kyty_version": _read(os.path.join(KYTY_DIR, "VERSION")),
+            "kyty_previous": _read(os.path.join(KYTY_PREV, "VERSION"))
+            if os.access(os.path.join(KYTY_PREV, "kyty_emulator"), os.X_OK) else "",
+            "channel": _channel(),
             "kyty_installed": os.access(os.path.join(KYTY_DIR, "kyty_emulator"), os.X_OK),
             "helper": _run("systemctl", "is-active", "kyty-lodhw.service")[1] == "active",
             "plugin_version": decky.DECKY_PLUGIN_VERSION,
@@ -1063,38 +1147,37 @@ class Plugin:
             "videos": {k: os.path.exists(os.path.join(CONFIG_DIR, k + ".webm")) for k in VIDEOS},
             "hdr": not os.path.exists(SDR_FLAG),
             "plugins": _plugins_state(),
+            "vblank": _vblank_read(VBLANK_DEFAULT) or "60",
             "ps5_apu": _ps5_apu(),
             "kernel": _kernel_status(),
             "game_running": _game_running(),
         }
 
-    async def latest_release(self):
-        def fetch():
-            rel = json.loads(_get(f"https://api.github.com/repos/{REPO}/releases/latest"))
-            assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
-            kyty = next((u for n, u in assets.items() if n.endswith("-Linux-x86_64.tar.gz")), "")
-            plugin = next((u for n, u in assets.items() if n.endswith("-Decky.zip")), "")
-            return {"tag": rel.get("tag_name", ""), "kyty_url": kyty, "plugin_url": plugin}
+    async def latest_release(self, channel=None):
+        channel = channel if channel in CHANNELS else _channel()
         try:
-            rel = await asyncio.to_thread(fetch)
+            rel = await asyncio.to_thread(_fetch_release, channel)
         except Exception as e:
-            decky.logger.error("latest release: %s", e)
-            return {"tag": "", "error": str(e)}
+            decky.logger.error("latest %s release: %s", channel, e)
+            return {"tag": "", "channel": channel, "error": str(e)}
+        rel["channel"] = channel
+        # Any other tag is an update, older ones too: switching the channel goes to its release.
         kyty = _read(os.path.join(KYTY_DIR, "VERSION"))
         plugin = _read(os.path.join(decky.DECKY_PLUGIN_DIR, "RELEASE"))
         newer = (kyty and rel["kyty_url"] and rel["tag"] != kyty) or \
                 (plugin and rel["plugin_url"] and rel["tag"] != plugin)
-        try:
-            if newer:
-                _mkdir_user(CONFIG_DIR)
-                with open(UPDATE_FLAG, "w") as f:
-                    f.write(rel["tag"] + "\n")
-                _chown(UPDATE_FLAG)
-            elif os.path.exists(UPDATE_FLAG):
-                os.remove(UPDATE_FLAG)
-        except OSError as e:
-            decky.logger.error("update flag: %s", e)
+        # Only the set channel's release is offered when a game starts.
+        if channel == _channel():
+            _update_flag(rel["tag"], newer)
         return rel
+
+    async def set_channel(self, channel):
+        if channel not in CHANNELS:
+            return {"tag": "", "channel": _channel(), "error": f"unknown channel {channel}"}
+        s = _load()
+        s["channel"] = channel
+        _save(s)
+        return await self.latest_release(channel)
 
     # --- KytyPS5-Native ---------------------------------------------------------------------------
 
@@ -1124,12 +1207,17 @@ class Plugin:
                         os.symlink(os.path.join("..", "data", d), os.path.join(new, d))
                 _chown(os.path.join(SHARE, "data"))
                 _chown(new)
-                old = KYTY_DIR + ".old"
-                shutil.rmtree(old, ignore_errors=True)
-                if os.path.exists(KYTY_DIR):
-                    os.rename(KYTY_DIR, old)
+                # The installed Kyty stays as the previous one (a single copy) for rollback_kyty.
+                if os.access(os.path.join(KYTY_DIR, "kyty_emulator"), os.X_OK):
+                    old = KYTY_PREV + ".old"
+                    shutil.rmtree(old, ignore_errors=True)
+                    if os.path.lexists(KYTY_PREV):
+                        os.rename(KYTY_PREV, old)
+                    os.rename(KYTY_DIR, KYTY_PREV)
+                    shutil.rmtree(old, ignore_errors=True)
+                else:
+                    shutil.rmtree(KYTY_DIR, ignore_errors=True)
                 os.rename(new, KYTY_DIR)
-                shutil.rmtree(old, ignore_errors=True)
             if os.path.exists(UPDATE_FLAG):
                 os.remove(UPDATE_FLAG)
             if not _ps5_apu():
@@ -1141,6 +1229,34 @@ class Plugin:
         except Exception as e:
             decky.logger.exception("install")
             return {"ok": False, "log": str(e)}
+
+    async def rollback_kyty(self):
+        """Back to the Kyty the last install replaced; the one installed now becomes the previous."""
+        if _game_running():
+            return {"ok": False, "log": "a game is running"}
+        if not os.access(os.path.join(KYTY_PREV, "kyty_emulator"), os.X_OK):
+            return {"ok": False, "log": "no previous version"}
+
+        def work():
+            swap = KYTY_DIR + ".swap"
+            shutil.rmtree(swap, ignore_errors=True)
+            if os.path.lexists(KYTY_DIR):
+                os.rename(KYTY_DIR, swap)
+            os.rename(KYTY_PREV, KYTY_DIR)
+            if os.path.lexists(swap):
+                os.rename(swap, KYTY_PREV)
+            tag = _read(os.path.join(KYTY_DIR, "VERSION"))
+            if not _ps5_apu():
+                return {"ok": True, "log": "", "tag": tag}
+            code, out = _install_helper()
+            return {"ok": code == 0, "log": out, "tag": tag}
+        try:
+            r = await asyncio.to_thread(work)
+        except Exception as e:
+            decky.logger.exception("rollback")
+            return {"ok": False, "log": str(e)}
+        await self.latest_release()
+        return r
 
     async def install_plugin(self, url, tag):
         def work():
@@ -1323,6 +1439,7 @@ class Plugin:
             # False while the game's executable is still being read for the first time.
             "addons_known": bool(entry) and entry.get("key") == _addon_key(g["path"]),
             "present_mode": _present_mode(title_id),
+            "vblank": _vblank_read(os.path.join(VBLANK_DIR, title_id)) or "global",
             "game_running": _game_running(),
         }
 
@@ -1348,6 +1465,26 @@ class Plugin:
             await asyncio.to_thread(_present_mode_write, title_id, mode)
         except OSError as e:
             decky.logger.exception("present mode file")
+            return {"ok": False, "log": str(e)}
+        return {"ok": True}
+
+    async def set_vblank(self, title_id, rate):
+        if rate not in VBLANK_RATES + ("global",) or not title_id or os.path.basename(title_id) != title_id or title_id in (".", ".."):
+            return {"ok": False, "log": "not a refresh rate of a game"}
+        try:
+            await asyncio.to_thread(_vblank_write, os.path.join(VBLANK_DIR, title_id), None if rate == "global" else rate)
+        except OSError as e:
+            decky.logger.exception("refresh rate file")
+            return {"ok": False, "log": str(e)}
+        return {"ok": True}
+
+    async def set_vblank_default(self, rate):
+        if rate not in VBLANK_RATES:
+            return {"ok": False, "log": "not a refresh rate"}
+        try:
+            await asyncio.to_thread(_vblank_write, VBLANK_DEFAULT, None if rate == VBLANK_RATES[0] else rate)
+        except OSError as e:
+            decky.logger.exception("refresh rate default file")
             return {"ok": False, "log": str(e)}
         return {"ok": True}
 

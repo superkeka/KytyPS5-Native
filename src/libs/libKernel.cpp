@@ -1152,6 +1152,16 @@ void KernelDispatchPendingSignalForCurrentThread() {
 	}
 }
 
+// Between the slices of a guest wait or sleep. Windows queues a guest signal as a user APC that runs only when a wait
+// returns: it is dispatched here. Linux delivers it as a host signal whose handler runs at once and is held back while
+// a handler runs, as on the PS5; a poll here would run a pending signal inside the running handler (nested). Nothing
+// to do.
+void KernelPollPendingSignalsForCurrentThread() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	KernelDispatchPendingSignalForCurrentThread();
+#endif
+}
+
 static int KYTY_SYSV_ABI KernelInstallExceptionHandler(int signum, void* handler) {
 	PRINT_NAME();
 
@@ -1388,6 +1398,12 @@ static void* KYTY_SYSV_ABI KernelGetProcParam() {
 
 static int KYTY_SYSV_ABI KernelIsTrinityMode() {
 	return Loader::SystemContentIsTrinityMode() ? 1 : 0;
+}
+
+// Whether the console hardware is a Pro, in either operation mode. The emulated console is a Pro
+// only when the game runs in Pro mode.
+static bool KYTY_SYSV_ABI KernelIsTrinitySoc() {
+	return Loader::SystemContentIsTrinityMode();
 }
 
 static int KYTY_SYSV_ABI KernelGetOperationMode(int* mode, int* submode) {
@@ -2258,23 +2274,23 @@ uint64_t KYTY_SYSV_ABI cfwBSQyr5Ys(uint64_t a1, uint64_t a2, uint64_t a3, uint64
 
 int KYTY_SYSV_ABI KernelSyncOnAddressWait8(volatile uint8_t* address, uint8_t expected, uint32_t* timeout_micros) {
 	LibKernel::LongWait long_wait("sync_on_address8", const_cast<const uint8_t*>(address), __builtin_return_address(0), expected);
-	return LibKernel::SyncOnAddress::Wait8(address, expected, timeout_micros, LibKernel::KernelDispatchPendingSignalForCurrentThread);
+	return LibKernel::SyncOnAddress::Wait8(address, expected, timeout_micros, LibKernel::KernelPollPendingSignalsForCurrentThread);
 }
 
 int KYTY_SYSV_ABI KernelSyncOnAddressWait16(volatile uint16_t* address, uint16_t expected, uint32_t* timeout_micros) {
 	LibKernel::LongWait long_wait("sync_on_address16", const_cast<const uint16_t*>(address), __builtin_return_address(0), expected);
-	return LibKernel::SyncOnAddress::Wait16(address, expected, timeout_micros, LibKernel::KernelDispatchPendingSignalForCurrentThread);
+	return LibKernel::SyncOnAddress::Wait16(address, expected, timeout_micros, LibKernel::KernelPollPendingSignalsForCurrentThread);
 }
 
 int KYTY_SYSV_ABI KernelSyncOnAddressWait32(volatile uint32_t* address, uint32_t expected, uint32_t* timeout_micros) {
 	LibKernel::LongWait long_wait("sync_on_address32", const_cast<const uint32_t*>(address), __builtin_return_address(0), expected);
-	return LibKernel::SyncOnAddress::Wait32(address, expected, timeout_micros, LibKernel::KernelDispatchPendingSignalForCurrentThread);
+	return LibKernel::SyncOnAddress::Wait32(address, expected, timeout_micros, LibKernel::KernelPollPendingSignalsForCurrentThread);
 }
 
 // The unsuffixed wait is the 64-bit one.
 int KYTY_SYSV_ABI KernelSyncOnAddressWait64(volatile uint64_t* address, uint64_t expected, uint32_t* timeout_micros) {
 	LibKernel::LongWait long_wait("sync_on_address64", const_cast<const uint64_t*>(address), __builtin_return_address(0), expected);
-	return LibKernel::SyncOnAddress::Wait64(address, expected, timeout_micros, LibKernel::KernelDispatchPendingSignalForCurrentThread);
+	return LibKernel::SyncOnAddress::Wait64(address, expected, timeout_micros, LibKernel::KernelPollPendingSignalsForCurrentThread);
 }
 
 int KYTY_SYSV_ABI KernelSyncOnAddressWake(volatile void* address, int32_t count) {
@@ -2303,11 +2319,11 @@ int KYTY_SYSV_ABI UmtxOp(volatile void* address, int operation, uint64_t value,
 				                            : duration.tv_sec * 1000000000 + duration.tv_nsec;
 				return POSIX_CALL(LibKernel::SyncOnAddress::Wait64(
 				    static_cast<volatile uint64_t*>(address), value, std::chrono::nanoseconds(timeout_ns),
-				    LibKernel::KernelDispatchPendingSignalForCurrentThread));
+				    LibKernel::KernelPollPendingSignalsForCurrentThread));
 			}
 			return POSIX_CALL(LibKernel::SyncOnAddress::Wait64(
 			    static_cast<volatile uint64_t*>(address), value, nullptr,
-			    LibKernel::KernelDispatchPendingSignalForCurrentThread));
+			    LibKernel::KernelPollPendingSignalsForCurrentThread));
 		case UMTX_OP_WAKE:
 			{
 				const int woken = LibKernel::SyncOnAddress::Wake(address, static_cast<int32_t>(value));
@@ -3595,6 +3611,7 @@ LIB_DEFINE(InitLibKernel_1) {
 	LIB_FUNC("8OnWXlgQlvo", LibKernel::KernelRtldThreadAtexitDecrement);
 	LIB_FUNC("959qrazPIrg", LibKernel::KernelGetProcParam);
 	LIB_FUNC("tU5e3f9gSiU", LibKernel::KernelIsTrinityMode);
+	LIB_FUNC("yu17wG8L5FI", LibKernel::KernelIsTrinitySoc);
 	LIB_FUNC("NH6xARDOVv8", LibKernel::KernelGetOperationMode);
 	LIB_FUNC("fTx66l5iWIA", FileSystem::KernelFsync);
 	LIB_FUNC("uvT2iYBBnkY", LibKernel::KernelSync);

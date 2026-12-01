@@ -1,7 +1,8 @@
-import { ButtonItem, ConfirmModal, Field, PanelSection, PanelSectionRow, showModal, staticClasses } from "@decky/ui";
+import { ButtonItem, ConfirmModal, DropdownItem, Field, PanelSection, PanelSectionRow, showModal, staticClasses } from "@decky/ui";
 import { definePlugin, routerHook } from "@decky/api";
 import { FaPlaystation } from "react-icons/fa";
 import {
+  Channel,
   KernelItem,
   autoSync,
   installKyty,
@@ -9,7 +10,11 @@ import {
   kernelRevert,
   latestRelease,
   reboot,
+  rollbackKyty,
+  setChannel,
+  pretty,
   short,
+  tagChannel,
   toast,
   updatePlugin,
   usePlugin,
@@ -31,6 +36,24 @@ function Content() {
 
   const kytyUpdate = !!release?.kyty_url && release.tag !== state.kyty_version;
   const pluginUpdate = !!release?.plugin_url && !!state.plugin_release && release.tag !== state.plugin_release;
+  // Switching the channel reads its release: any tag other than the installed one is offered, an older one too.
+  const channelRow = (
+    <PanelSectionRow>
+      <DropdownItem
+        label="Channel"
+        disabled={!!busy}
+        rgOptions={(["stable", "nightly"] as Channel[]).map((c) => ({ data: c, label: c }))}
+        selectedOption={release?.channel ?? state.channel}
+        onChange={(option) =>
+          run("Channel", async () => {
+            const r = await setChannel(option.data);
+            setRelease(r);
+            if (r.error) toast(`No ${option.data} release: ${r.error}`);
+          })
+        }
+      />
+    </PanelSectionRow>
+  );
   const kernelText = (it: KernelItem) =>
     it.reverting ? "on until reboot" : it.ok ? "on" : it.pending ? "after reboot" : it.configured ? `set to ${it.configured}` : "off";
 
@@ -40,18 +63,22 @@ function Content() {
         <PanelSectionRow>
           <Field
             label="Version"
-            description={
-              !state.ps5_apu ? "Vulkan path (native mode needs the PS5's APU)" : state.helper ? "Native mode, root helper running" : "Root helper not running"
-            }
+            description={[
+              state.kyty_installed && tagChannel(state.kyty_version),
+              !state.ps5_apu ? "Vulkan path (native mode needs the PS5's APU)" : state.helper ? "Native mode, root helper running" : "Root helper not running",
+            ]
+              .filter(Boolean)
+              .join(" · ")}
           >
-            {state.kyty_installed ? short(state.kyty_version) || "installed" : "not installed"}
+            <span style={{ whiteSpace: "nowrap" }}>{state.kyty_installed ? pretty(state.kyty_version) || "installed" : "not installed"}</span>
           </Field>
         </PanelSectionRow>
+        {!state.kyty_installed && channelRow}
         {!state.kyty_installed && (
           <PanelSectionRow>
             <ButtonItem
               layout="below"
-              disabled={!!busy || state.game_running}
+              disabled={!!busy || state.game_running || !release?.kyty_url}
               onClick={() =>
                 run("Installing KytyPS5-Native", async () => {
                   const r = await installKyty(release!.kyty_url!, release!.tag);
@@ -126,14 +153,17 @@ function Content() {
             )}
           </PanelSectionRow>
         )}
+        {state.kyty_installed && channelRow}
         {state.kyty_installed && (
           <PanelSectionRow>
             <ButtonItem
               layout="below"
               description={
                 kytyUpdate || pluginUpdate
-                  ? `${short(release!.tag)} is out: press to update`
-                  : `Plugin ${short(state.plugin_release) || state.plugin_version}: press to check`
+                  ? `${pretty(release!.tag, true)} is out: press to update`
+                  : release && !release.error
+                    ? "Up to date"
+                    : "Press to check"
               }
               disabled={!!busy || ((kytyUpdate || pluginUpdate) && state.game_running)}
               onClick={() =>
@@ -145,7 +175,7 @@ function Content() {
                           toast(r.log || "failed");
                           return;
                         }
-                        toast(`KytyPS5-Native ${short(release!.tag)} installed`);
+                        toast(`${pretty(release!.tag, true)} installed`);
                       }
                       if (pluginUpdate) await updatePlugin(release!);
                     })
@@ -154,11 +184,35 @@ function Content() {
                       setRelease(r);
                       const kyty = !!r.kyty_url && r.tag !== state.kyty_version;
                       const plugin = !!r.plugin_url && !!state.plugin_release && r.tag !== state.plugin_release;
-                      toast(r.error ? `No connection to GitHub: ${r.error}` : kyty || plugin ? `${short(r.tag)} is out` : "Up to date");
+                      toast(r.error ? `No connection to GitHub: ${r.error}` : kyty || plugin ? `${pretty(r.tag, true)} is out` : "Up to date");
                     })
               }
             >
               {busy === "Update" ? "Updating..." : busy === "Check" ? "Checking..." : "Updates"}
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
+        {state.kyty_installed && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              description={state.kyty_previous ? `Back to ${pretty(state.kyty_previous, true)}` : "No previous version kept yet"}
+              disabled={!!busy || !state.kyty_previous || state.game_running}
+              onClick={() =>
+                confirm(
+                  "Previous version",
+                  `Go back to ${pretty(state.kyty_previous, true)}? The one installed now (${pretty(state.kyty_version, true)}) is kept as the previous.`,
+                  "Go back",
+                  () =>
+                    run("Rollback", async () => {
+                      const r = await rollbackKyty();
+                      toast(r.ok ? `${pretty(r.tag || state.kyty_previous, true)} restored` : r.log || "failed");
+                      setRelease(await latestRelease());
+                    }),
+                )
+              }
+            >
+              {busy === "Rollback" ? "Restoring..." : "Previous version"}
             </ButtonItem>
           </PanelSectionRow>
         )}
