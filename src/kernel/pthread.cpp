@@ -4104,6 +4104,20 @@ int KYTY_SYSV_ABI PthreadRename(Pthread thread, const char* name) {
 		             thread->guest.thread_id, name, thread->attr->guest_priority, static_cast<unsigned long long>(thread->attr->affinity));
 	}
 	thread->name = std::string(name);
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
+	// Titles often name their threads after creating them; give the host thread the new name too,
+	// so host tools (top -H, perf) can tell them apart. /proc/self/task/<tid>/comm works for any
+	// thread of this process.
+	if (thread->host_thread_id != 0) {
+		char path[64];
+		std::snprintf(path, sizeof(path), "/proc/self/task/%llu/comm",
+		              static_cast<unsigned long long>(thread->host_thread_id));
+		if (std::FILE* f = std::fopen(path, "w"); f != nullptr) {
+			std::fputs(thread->name.substr(0, 15).c_str(), f);
+			std::fclose(f);
+		}
+	}
+#endif
 
 	return OK;
 }
