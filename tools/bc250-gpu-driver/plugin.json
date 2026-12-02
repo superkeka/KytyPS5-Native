@@ -1,0 +1,10 @@
+{
+  "name": "BC-250 GPU Driver",
+  "author": "loddi-o",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["bc250", "gpu", "driver", "kyty", "root"],
+    "description": "Switch the AMD BC-250 between the stock amdgpu and the PS5 amdgpu for KytyPS5 (40 CUs, two gfx rings, GPU interrupts), for the next boot only or on every boot, with automatic fallback to the stock driver."
+  }
+}

@@ -1,0 +1,9 @@
+a19d5cca46c1e5d8f88061cb2fb1569bcaa82967d3e420fed72449cecf5846ff  0011-bc250-40cu-unlock.patch
+20f9551ea5d0f04b5f422c1eadfbf18143eb702c839b116625b7ff2ff699a621  0023-bc250-gfx10-second-gfx-ring.patch
+dc6e5218dbb3431c3746b7c603375f7a1dfb4017d5492a22943617bcc33ade4c  0024a-steamos-7.2-signal-page-slots.patch
+f4e0206ec78c79f7fffac3e4b8a5e7d3c98786f8275eee27a991648e47e80c1c  0024-bc250-kfd-eop-events.patch
+89650aafe650778121a0f4597631088ebdc9f6a2f151cd1866ebc07f8b9e65de  0025-bc250-kfd-nohws-vmid-flush.patch
+5d5406e08cdde97ca503f32d10904ff2a66c6526de8576597e0406a4b3a3cd42  0026-bc250-gmc-flush-type-knob.patch
+fdd7829d155e2c1af51461e73df4b2c0d1d6e398efe2ca8e49ffdcd4c94e798d  0027-bc250-mtype-rw-c-rw-s.patch
+a0ddcd5c5f86f9f4601b6180ab4b4ef81c096c9377130509864924e94a561cae  0028-bc250-gmc-kfd-vmid-mmio-flush.patch
+84eedaabf8ec194d1ca0c9b221e4115237dfd8a0b175b7f88093854ead6af030  0029-bc250-cc-wgp-mask.patch
