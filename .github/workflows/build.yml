@@ -182,6 +182,120 @@ jobs:
           path: _Build/linux/install/**
           if-no-files-found: error
 
+  windows:
+    name: Build KytyPS5 (Windows)
+    needs: metadata
+    runs-on: windows-2025
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Visual Studio environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Locate vcpkg
+        id: vcpkg
+        shell: pwsh
+        run: |
+          $vcpkgRoot = Split-Path (Get-Command vcpkg).Source
+          $portHash = (Get-FileHash "$vcpkgRoot\ports\glslang\vcpkg.json" -Algorithm SHA256).Hash
+          "root=$vcpkgRoot" |
+            Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "port_hash=$($portHash.ToLowerInvariant())" |
+            Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Cache glslang
+        id: glslang_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.vcpkg.outputs.root }}\installed\x64-windows
+          key: glslang-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg.outputs.port_hash }}-tools-opt
+
+      - name: Install glslang
+        shell: pwsh
+        run: |
+          $vcpkgRoot = "${{ steps.vcpkg.outputs.root }}"
+          if ("${{ steps.glslang_cache.outputs.cache-hit }}" -ne "true") {
+            vcpkg install glslang[tools,opt]:x64-windows
+          }
+          "$vcpkgRoot\installed\x64-windows\tools\glslang" |
+            Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install Qt 6.10.3
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.10.3"
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          cache: true
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Verify toolchain
+        shell: cmd
+        run: |
+          git --version
+          cmake --version
+          ninja --version
+          clang-cl --version
+          glslangValidator --version
+          echo Qt6_DIR=%Qt6_DIR%
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -S . -B _Build/windows `
+            -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON `
+            "-DKYTY_BUILD_ORIGIN=$env:KYTY_BUILD_ORIGIN" `
+            "-DKYTY_BUILD_REPOSITORY=$env:KYTY_BUILD_REPOSITORY" `
+            "-DKYTY_RELEASE_TAG=${{ needs.metadata.outputs.release_tag }}" `
+            -DCMAKE_C_COMPILER=clang-cl `
+            -DCMAKE_CXX_COMPILER=clang-cl `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
+            "-DCMAKE_PREFIX_PATH=$env:Qt6_DIR"
+
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake --build _Build/windows --target launcher `
+            audio_out2_port_tests ngs2_sampler_tests pad_haptics_tests controller_settings_tests host_input_tests ime_dialog_tests lru_cache_tests virtual_memory_allocation_tests `
+            shader_recompiler_compute_tests `
+            resource_tracking_tests scalar_provenance_tests `
+            resource_materialization_tests shader_vertex_metadata_tests archive_file_tests avplayer_file_tests --parallel
+
+      - name: Test
+        shell: pwsh
+        run: |
+          ctest --test-dir _Build/windows --output-on-failure `
+            -R "^(audio_out2_port|ngs2_sampler|pad_haptics|controller_settings|host_input|ime_dialog|lru_cache|resource_tracking|scalar_provenance|resource_materialization|shader_vertex_metadata|archive_file|avplayer_file|virtual_memory_allocation)$"
+
+      - name: Install
+        shell: pwsh
+        run: cmake --install _Build/windows --prefix _Build/windows/install
+
+      - name: Verify Windows package
+        shell: pwsh
+        run: |
+          if (!(Test-Path _Build/windows/install/kyty_launcher.exe)) { throw "Launcher missing" }
+          if (!(Test-Path _Build/windows/install/kyty_emulator.exe)) { throw "Emulator missing" }
+          & _Build/windows/install/kyty_emulator.exe --help
+          if ($LASTEXITCODE -ne 0) { throw "Emulator help smoke test failed" }
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: KytyPS5-Windows-x64
+          path: _Build/windows/install/**
+          if-no-files-found: error
+
   decky:
     name: Build the Decky plugin
     needs: metadata
@@ -302,3 +416,38 @@ jobs:
               echo "removing $tag"
               gh release delete "$tag" --cleanup-tag --yes --repo "$GITHUB_REPOSITORY"
             done
+
+  release-windows:
+    name: Publish Windows build
+    if: >-
+      github.event_name == 'push' &&
+      github.repository == 'superkeka/KytyPS5-Native'
+    needs: [metadata, release, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_NAME: ${{ needs.metadata.outputs.release_tag }}
+
+    steps:
+      - name: Download Windows build
+        uses: actions/download-artifact@v4
+        with:
+          name: KytyPS5-Windows-x64
+          path: artifacts/KytyPS5-Windows-x64
+
+      - name: Package Windows build
+        shell: bash
+        run: |
+          windows_dir="artifacts/KytyPS5-Windows-x64"
+          test -f "$windows_dir/kyty_launcher.exe"
+          test -f "$windows_dir/kyty_emulator.exe"
+          (cd "$windows_dir" && zip -qr "$GITHUB_WORKSPACE/$RELEASE_NAME-Windows-x64.zip" .)
+
+      - name: Upload Windows release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$RELEASE_NAME" "$RELEASE_NAME-Windows-x64.zip" \
+            --clobber --repo "$GITHUB_REPOSITORY"
