@@ -9,6 +9,8 @@
 #include <array>
 #include <cmath>
 #include <map>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Controller::DualSenseHaptics {
@@ -155,6 +157,29 @@ void CloseDevice(Stream* stream) {
 			}
 		}
 	}
+}
+
+// Whether a gamepad instance is a DualSense. SDL_GetGamepadTypeForID looks the pad's GUID up in SDL's mapping table (string
+// compares under the joystick lock): asked on every audio push that was ~2% of a core on the audio output thread, also with
+// no pad behind the id. An instance id names one connection and SDL never hands it out again, so a pad SDL knows keeps its
+// answer; an id with no pad yet is asked again after 2 s.
+bool IsDualSenseId(int controller) {
+	struct Known {
+		bool     ps;
+		uint64_t until;
+	};
+	static std::mutex                     mutex;
+	static std::unordered_map<int, Known> known;
+	const uint64_t                        now = SDL_GetTicks();
+	std::lock_guard                       lock(mutex);
+	if (const auto it = known.find(controller); it != known.end() && now < it->second.until) {
+		return it->second.ps;
+	}
+	const auto id   = static_cast<SDL_JoystickID>(controller);
+	const auto type = SDL_GetGamepadTypeForID(id);
+	const bool ps   = type == SDL_GAMEPAD_TYPE_PS5;
+	known[controller] = Known {ps, type != SDL_GAMEPAD_TYPE_UNKNOWN ? UINT64_MAX : now + 2000};
+	return ps;
 }
 
 bool IsWireless(int controller) {
@@ -342,8 +367,7 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 	if (frames == 0) {
 		return 0;
 	}
-	const bool is_dualsense =
-	    SDL_GetGamepadTypeForID(static_cast<SDL_JoystickID>(controller)) == SDL_GAMEPAD_TYPE_PS5;
+	const bool is_dualsense = IsDualSenseId(controller);
 	const bool bt_motors = is_dualsense && BluetoothHapticsOff() && IsWireless(controller);
 	if (bt_motors && !stream->motor_logged) {
 		stream->motor_logged = true;
@@ -456,7 +480,7 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 }
 
 bool SetVibration(int controller, uint8_t large_motor, uint8_t small_motor, uint32_t duration_ms) {
-	if (SDL_GetGamepadTypeForID(static_cast<SDL_JoystickID>(controller)) != SDL_GAMEPAD_TYPE_PS5) {
+	if (!IsDualSenseId(controller)) {
 		return false;
 	}
 	Common::LockGuard lock(g_mutex);
