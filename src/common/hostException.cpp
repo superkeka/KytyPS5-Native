@@ -202,12 +202,22 @@ static void SignalHandler(int signal_number, siginfo_t* signal_info, void* nativ
 #endif
 	info.native_code    = static_cast<uint32_t>(signal_number);
 	info.native_context = context;
+#if !defined(__APPLE__)
+	info.trap_number = static_cast<int64_t>(registers[REG_TRAPNO]);
+	info.error_code  = static_cast<uint64_t>(registers[REG_ERR]);
+#endif
 	if (signal_number == SIGILL) {
 		info.type = ExceptionType::IllegalInstruction;
 	} else {
 		info.type                   = ExceptionType::AccessViolation;
-		info.access_violation_type  = DecodeAccess(context);
 		info.access_violation_vaddr = reinterpret_cast<uint64_t>(signal_info->si_addr);
+		// The error code is a page-fault code only for a page fault. Any other SIGSEGV (a general
+		// protection fault: a non-canonical address, or `int N` through a kernel-only gate, which
+		// is how a guest `int 0x41` assert arrives with error 0x20a and address 0) has no access
+		// type, and decoding its error code would report a write to address 0.
+		const bool page_fault = info.trap_number < 0 || info.trap_number == 14;
+		info.access_violation_type =
+		    page_fault ? DecodeAccess(context) : AccessViolationType::Unknown;
 	}
 
 	const auto handler = g_handler.load(std::memory_order_acquire);

@@ -716,7 +716,20 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 		return true;
 	}
 
-	if (info->type == Common::HostException::ExceptionType::AccessViolation) {
+	// A general-protection SIGSEGV (Linux reports the vector) has no fault address or access type,
+	// so none of the page-fault layers below can claim it; it still gets the guest report.
+	const bool general_protection =
+	    info->type == Common::HostException::ExceptionType::AccessViolation &&
+	    info->trap_number == 13;
+
+	// `int 0x41` (cd 41) is how the PS5 titles seen so far (RAGE) raise a fatal assert. User mode
+	// reaches the kernel-only vector as #GP with error code (0x41 << 3) | 2 = 0x20a.
+	const bool guest_int41 = general_protection && IsReadableRange(info->exception_address, 2) &&
+	                         reinterpret_cast<const uint8_t*>(info->exception_address)[0] == 0xcd &&
+	                         reinterpret_cast<const uint8_t*>(info->exception_address)[1] == 0x41;
+
+	if (info->type == Common::HostException::ExceptionType::AccessViolation &&
+	    !general_protection) {
 		using CoreAccess = Common::HostException::AccessViolationType;
 		using GpuAccess  = Libs::Graphics::PageFaultAccess;
 		GpuAccess access;
@@ -763,6 +776,18 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 		}
 		std::printf("--- Guest fault context ---\n");
 		std::printf("thread: %s\n", thread_name);
+		if (info->trap_number >= 0) {
+			std::printf("trap: %" PRId64 "%s, error code 0x%" PRIx64 "\n", info->trap_number,
+			            info->trap_number == 14   ? " (page fault)"
+			            : info->trap_number == 13 ? " (general protection)"
+			                                      : "",
+			            info->error_code);
+		}
+		if (guest_int41) {
+			std::printf("guest fatal assert (int 0x41) at pc 0x%016" PRIx64
+			            ": the title stopped itself; this is not an emulator memory fault\n",
+			            info->exception_address);
+		}
 		std::printf("rax=%016" PRIx64 " rbx=%016" PRIx64 " rcx=%016" PRIx64 " rdx=%016" PRIx64 "\n"
 		            "rsi=%016" PRIx64 " rdi=%016" PRIx64 " rbp=%016" PRIx64 " rsp=%016" PRIx64 "\n"
 		            "r8 =%016" PRIx64 " r9 =%016" PRIx64 " r10=%016" PRIx64 " r11=%016" PRIx64 "\n"
@@ -785,6 +810,25 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 				std::printf("%s %016" PRIx64, (i % 4 == 0) ? "\n " : "", stack[i]);
 			}
 			std::printf("\n");
+		}
+		// Guest return addresses along the rbp chain. Lock-free on purpose (FindProgramByAddr takes
+		// the linker mutex): only the main program is named, as eboot+<ELF vaddr>.
+		{
+			void*       guest_frames[32];
+			const int   depth        = WalkGuestStack(info->rbp, info->rsp, guest_frames,
+			                                          static_cast<int>(std::size(guest_frames)));
+			const auto* main_program = g_tls_main_program;
+			std::printf("guest frames (rbp chain, %d):\n", depth);
+			for (int i = 0; i < depth; i++) {
+				const auto addr = reinterpret_cast<uint64_t>(guest_frames[i]);
+				if (main_program != nullptr && addr >= main_program->base_vaddr &&
+				    addr < main_program->base_vaddr + main_program->base_size_aligned) {
+					std::printf("  [%2d] %016" PRIx64 " eboot+0x%" PRIx64 "\n", i, addr,
+					            addr - main_program->base_vaddr);
+				} else {
+					std::printf("  [%2d] %016" PRIx64 "\n", i, addr);
+				}
+			}
 		}
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 		// Host frames as module+offset, so a crash in emulator code can be symbolized afterwards
