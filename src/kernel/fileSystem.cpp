@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -447,6 +448,39 @@ std::filesystem::path GetRealFilename(const std::string& mounted_file_name) {
 	return g_mount_points->ResolvePath(mounted_file_name);
 }
 
+bool LogOpenEnabled() {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_LOG_OPEN");
+		return v != nullptr && v[0] == '1';
+	}();
+	return enabled;
+}
+
+void LogOpen(const char* what, const char* guest_path, const char* fmt, ...) {
+	if (!LogOpenEnabled()) {
+		return;
+	}
+	char    tail[512] {};
+	va_list args;
+	va_start(args, fmt);
+	std::vsnprintf(tail, sizeof(tail), fmt, args);
+	va_end(args);
+	std::fprintf(stderr, "%s %llu ms: %s%s%s\n", what,
+	             static_cast<unsigned long long>(Loader::Timer::GetTimeMs()),
+	             guest_path != nullptr ? guest_path : "(null)", tail[0] != '\0' ? " " : "", tail);
+}
+
+// ENOENT under KYTY_LOG_OPEN=1: no mount point covers the path, or the host file is missing.
+static void LogMissing(const char* what, const char* guest_path,
+                       const std::filesystem::path& real_name) {
+	if (real_name.empty()) {
+		LogOpen(what, guest_path, "-> ENOENT (no mount point)");
+	} else {
+		LogOpen(what, guest_path, "-> ENOENT (missing on host: %s)",
+		        Common::PathToString(real_name).c_str());
+	}
+}
+
 bool IsOpenDescriptor(int d) {
 	const auto* file = g_files->GetFile(d);
 	return file != nullptr && file->opened;
@@ -463,14 +497,7 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 	auto flags_u = static_cast<uint32_t>(flags);
 
 	// KYTY_LOG_OPEN=1 (diagnostics): every file the title opens, with the time.
-	if (static const bool log_open = [] {
-		    const char* v = std::getenv("KYTY_LOG_OPEN");
-		    return v != nullptr && v[0] == '1';
-	    }();
-	    log_open) {
-		std::fprintf(stderr, "open %llu ms: %s flags 0x%x\n", static_cast<unsigned long long>(Loader::Timer::GetTimeMs()),
-		             path, flags_u);
-	}
+	LogOpen("open", path, "flags 0x%x", flags_u);
 
 	LOGF("\t path = %s\n"
 	     "\t flags = %08" PRIx32 "\n"
@@ -531,6 +558,7 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 	bool read_only  = false;
 	file->real_name = g_mount_points->ResolvePath(file->name, &read_only);
 	if (file->real_name.empty()) {
+		LogMissing("open", path, file->real_name);
 		g_files->DeleteDescriptor(descriptor);
 		return KERNEL_ERROR_ENOENT;
 	}
@@ -541,6 +569,7 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 
 	// A missing path opened without O_CREAT is ENOENT
 	if (!creat && !dir_exist && !file_exist) {
+		LogMissing("open", path, file->real_name);
 		g_files->DeleteDescriptor(descriptor);
 		return KERNEL_ERROR_ENOENT;
 	}
@@ -1181,7 +1210,14 @@ int KYTY_SYSV_ABI KernelStat(const char* path, FileStat* sb) {
 		return OK;
 	}
 
-	return StatHostPath(g_mount_points->ResolvePath(path), sb);
+	const auto real_name = g_mount_points->ResolvePath(path);
+	const int  result    = StatHostPath(real_name, sb);
+	if (result == KERNEL_ERROR_ENOENT) {
+		LogMissing("stat", path, real_name);
+	} else {
+		LogOpen("stat", path, "-> %s", result == OK ? "ok" : "error");
+	}
+	return result;
 }
 
 int StatHostPath(const std::filesystem::path& real_file_name, FileStat* sb) {
