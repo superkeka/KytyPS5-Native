@@ -55,6 +55,14 @@ On the BC-250 native mode turns on by itself; `KYTY_NATIVE_GPU=0` turns it off.
 `kyty_emulator --game /path/to/game` runs a game without the launcher, `kyty_emulator --help` lists
 the options.
 
+### Windows
+
+Download and unpack the latest `KytyPS5-Native-*-Windows-x64.zip` from
+[Releases](https://github.com/superkeka/KytyPS5-Native/releases), then run `kyty_launcher.exe`.
+Windows uses the standard Vulkan renderer, so an AMD RDNA 2 card can be used with a current Vulkan
+driver. This does not use the BC-250 native GPU backend: that path relies on Linux `amdgpu`/KFD
+kernel interfaces and BC-250-specific behavior, and remains Linux-only.
+
 ## Status
 
 <table align="center">
