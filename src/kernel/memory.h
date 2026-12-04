@@ -5,6 +5,10 @@
 #include "common/common.h"
 #include "common/virtualMemory.h"
 
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+#include <vector>
+#endif
+
 namespace Libs::Graphics {
 class RenderContext;
 enum class PageFaultAccess;
@@ -237,6 +241,10 @@ uint64_t TestDirectMappingCount();
 uint64_t TestFlexibleMappingCount();
 uint64_t TestBackingBytesZeroed();
 bool     TestGuestFreeRangeBounds();
+void     TestSetAutomaticResidencyHook(uint64_t block_size, bool (*is_resident)(uint64_t));
+void     TestCollectDemotableAutomaticBlocks(uint64_t now_ms, uint64_t cooldown_ms,
+                                             size_t keep_spare, size_t max_demote,
+                                             std::vector<uint64_t>* out_blocks);
 #endif
 
 } // namespace Libs::LibKernel::Memory

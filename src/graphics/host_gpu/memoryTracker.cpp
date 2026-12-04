@@ -8,7 +8,7 @@ namespace Libs::Graphics {
 static_assert(std::atomic<void*>::is_always_lock_free);
 
 MemoryTracker::MemoryTracker(PageManager& page_manager): m_page_manager(page_manager) {
-	m_regions = std::make_unique<std::atomic<RegionManager*>[]>(REGION_COUNT);
+	m_regions_l1 = std::make_unique<std::atomic<L2Table*>[]>(L1_SIZE);
 }
 
 MemoryTracker::~MemoryTracker() = default;
@@ -52,17 +52,28 @@ void MemoryTracker::ValidateRange(uint64_t vaddr, uint64_t size) {
 }
 
 RegionManager* MemoryTracker::GetOrCreateRegion(uint64_t index) {
-	if (auto* manager = m_regions[index].load(std::memory_order_acquire); manager != nullptr) {
-		return manager;
+	const auto l1   = index >> L2_SHIFT;
+	const auto l2_i = index & (L2_SIZE - 1);
+	if (auto* l2 = m_regions_l1[l1].load(std::memory_order_acquire); l2 != nullptr) {
+		if (auto* manager = (*l2)[l2_i].load(std::memory_order_acquire); manager != nullptr) {
+			return manager;
+		}
 	}
 	std::lock_guard lock(m_region_mutex);
-	if (auto* manager = m_regions[index].load(std::memory_order_acquire); manager != nullptr) {
+	auto*           l2 = m_regions_l1[l1].load(std::memory_order_acquire);
+	if (l2 == nullptr) {
+		auto table = std::make_unique<L2Table>();
+		l2         = table.get();
+		m_l2_storage.push_back(std::move(table));
+		m_regions_l1[l1].store(l2, std::memory_order_release);
+	}
+	if (auto* manager = (*l2)[l2_i].load(std::memory_order_acquire); manager != nullptr) {
 		return manager;
 	}
 	auto  manager = std::make_unique<RegionManager>(m_page_manager, index * TRACKER_REGION_SIZE);
 	auto* ptr     = manager.get();
 	m_region_storage.push_back(std::move(manager));
-	m_regions[index].store(ptr, std::memory_order_release);
+	(*l2)[l2_i].store(ptr, std::memory_order_release);
 	return ptr;
 }
 

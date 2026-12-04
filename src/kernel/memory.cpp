@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -79,6 +80,8 @@ static uint64_t                 g_gpu_table_memory     = INCLUDED_TABLE_MEMORY;
 static Graphics::RenderContext* g_gpu_resources        = nullptr;
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 static void (*g_test_gpu_range)(bool, uint64_t, size_t) = nullptr;
+static uint64_t g_test_automatic_block_size             = 0;
+static bool (*g_test_automatic_block_resident)(uint64_t) = nullptr;
 #endif
 
 static Graphics::RenderContext& GetGpuResources() {
@@ -704,6 +707,9 @@ public:
 	           AllocationKind kind = AllocationKind::Direct);
 	bool ReserveAutomatic(uint64_t size, PhysicalRanges* ranges);
 	void RestoreAutomatic(const PhysicalRanges& ranges);
+	void CollectDemotableAutomaticBlocks(uint64_t block_size, bool (*is_resident)(uint64_t),
+	                                     uint64_t now_ms, uint64_t cooldown_ms, size_t keep_spare,
+	                                     size_t max_demote, std::vector<uint64_t>* out_blocks);
 	bool Available(uint64_t search_start, uint64_t search_end, size_t alignment,
 	               uint64_t* phys_addr_out, uint64_t* size_out);
 	bool Release(uint64_t start, size_t len);
@@ -722,6 +728,7 @@ public:
 	[[nodiscard]] const std::map<uint64_t, Mapping>& GetMappings() const { return m_mappings; }
 
 private:
+	void                                  ClearEmptyBlockMarks(uint64_t start, uint64_t size);
 	void                                  ReclaimAutomatic(uint64_t start, uint64_t size);
 	std::map<uint64_t, Mapping>::iterator SplitMapping(uint64_t vaddr);
 	std::map<uint64_t, uint32_t>::iterator SplitMappedRefs(uint64_t phys_addr);
@@ -730,6 +737,9 @@ private:
 	std::map<uint64_t, AllocatedBlock> m_physical;
 	std::map<uint64_t, uint64_t>       m_free;
 	std::map<uint64_t, uint64_t>       m_automatic_free;
+	// Per-block timestamp (monotonic ms) when a whole GEM block first became 100% free in m_automatic_free.
+	std::vector<uint64_t>              m_empty_block_since_ms;
+	uint64_t                           m_empty_block_size = 0;
 	// Track backing ownership while a transaction changes views before publishing VirtualRanges.
 	// Names, protections and memory types live only in VirtualRanges. Physical offsets may alias.
 	std::map<uint64_t, Mapping> m_mappings;
@@ -1385,18 +1395,124 @@ bool PhysicalMemory::Available(uint64_t search_start, uint64_t search_end, size_
 	return true;
 }
 
+static uint64_t AmmNowMs() {
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                    std::chrono::steady_clock::now().time_since_epoch())
+	                    .count();
+	return ms > 0 ? static_cast<uint64_t>(ms) : 1u;
+}
+
+static uint64_t ReadHostMemAvailableBytesCached() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+	static std::atomic<uint64_t> last_ms {0};
+	static std::atomic<uint64_t> cached_bytes {UINT64_MAX};
+	const uint64_t               now  = AmmNowMs();
+	const uint64_t               prev = last_ms.load(std::memory_order_relaxed);
+	if (prev != 0 && now >= prev && now - prev < 500) {
+		return cached_bytes.load(std::memory_order_relaxed);
+	}
+	uint64_t avail_bytes = UINT64_MAX;
+	if (FILE* f = std::fopen("/proc/meminfo", "re"); f != nullptr) {
+		char               line[128];
+		unsigned long long kb = 0;
+		while (std::fgets(line, sizeof(line), f) != nullptr) {
+			if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+				avail_bytes = static_cast<uint64_t>(kb) << 10u;
+				break;
+			}
+		}
+		std::fclose(f);
+	}
+	cached_bytes.store(avail_bytes, std::memory_order_relaxed);
+	last_ms.store(now, std::memory_order_relaxed);
+	return avail_bytes;
+#else
+	return UINT64_MAX;
+#endif
+}
+
+static uint64_t AutomaticBlockSize() {
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+	if (g_test_automatic_block_size != 0) {
+		return g_test_automatic_block_size;
+	}
+#endif
+#if KYTY_GEM_BACKING_SUPPORTED
+	return Libs::Graphics::NativeGpu::GemBacking::BlockSize();
+#else
+	return uint64_t {16} << 20u;
+#endif
+}
+
+static bool IsAutomaticBlockResident(uint64_t block_idx) {
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+	if (g_test_automatic_block_resident != nullptr) {
+		return g_test_automatic_block_resident(block_idx);
+	}
+#endif
+#if KYTY_GEM_BACKING_SUPPORTED
+	if (auto* gem = GetGemBacking(); gem != nullptr) {
+		return gem->IsBlockResident(block_idx);
+	}
+#endif
+	(void)block_idx;
+	return false;
+}
+
+static bool AutomaticHasResidencyTracking() {
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+	if (g_test_automatic_block_resident != nullptr) {
+		return true;
+	}
+#endif
+#if KYTY_GEM_BACKING_SUPPORTED
+	if (GetGemBacking() != nullptr) {
+		return true;
+	}
+#endif
+	return false;
+}
+
+void PhysicalMemory::ClearEmptyBlockMarks(uint64_t start, uint64_t size) {
+	if (size == 0 || m_empty_block_size == 0 || m_empty_block_since_ms.empty()) {
+		return;
+	}
+	const uint64_t first = start / m_empty_block_size;
+	const uint64_t last  = (start + size - 1) / m_empty_block_size;
+	for (uint64_t b = first; b <= last && b < m_empty_block_since_ms.size(); ++b) {
+		m_empty_block_since_ms[b] = 0;
+	}
+}
+
 // The pool's pages for one AMM map, in as few contiguous pieces as the free list allows: each piece is a host mapping
 // and a GPU page-table update of its own (the PS5 maps any pages with one page-table write, so its pieces cost nothing).
-// The smallest free range that holds it all, placed so it stays inside one GEM block (16 MiB) where that range allows;
-// otherwise the lowest free addresses first. KYTY_AMM_FIRST_FIT=1: always the lowest free addresses first, as before.
+// With GEM backing, strongly prefers already-resident blocks at the lowest block indices (single resident block ->
+// contiguous resident blocks -> bounded scatter across largest resident holes -> lowest unpromoted block) so upper
+// AMM blocks drain completely empty for GTT reclamation instead of marching high-water monotonically upward.
+// KYTY_AMM_FIRST_FIT=1: always lowest free addresses first. KYTY_AMM_RESIDENT_PACK=0: legacy best-fit.
 bool PhysicalMemory::ReserveAutomatic(uint64_t size, PhysicalRanges* ranges) {
 	static const bool first_fit = [] {
 		const char* v = std::getenv("KYTY_AMM_FIRST_FIT");
 		return v != nullptr && v[0] == '1';
 	}();
+	static const bool resident_pack = [] {
+		const char* v = std::getenv("KYTY_AMM_RESIDENT_PACK");
+		return v == nullptr || v[0] != '0';
+	}();
+	static const size_t max_resident_pieces_cfg = [] {
+		const char* v = std::getenv("KYTY_AMM_MAX_RESIDENT_PIECES");
+		if (v != nullptr && v[0] != '\0') {
+			const auto n = std::strtoull(v, nullptr, 0);
+			if (n > 0) {
+				return static_cast<size_t>(n);
+			}
+		}
+		return size_t {16};
+	}();
 	auto take = [&] {
 		for (const auto& [offset, length]: *ranges) {
 			RemoveFreeRange(m_automatic_free, offset, length);
+			ClearEmptyBlockMarks(offset, length);
 		}
 		return true;
 	};
@@ -1412,11 +1528,169 @@ bool PhysicalMemory::ReserveAutomatic(uint64_t size, PhysicalRanges* ranges) {
 		ranges->clear();
 		return false;
 	}
-	constexpr uint64_t kBlock    = uint64_t {16} << 20u;
-	uint64_t           best      = 0;
-	uint64_t           best_size = UINT64_MAX;
-	bool               best_in   = false; // fits inside one block
-	uint64_t           total     = 0;
+	const uint64_t kBlock = AutomaticBlockSize();
+	if (resident_pack && AutomaticHasResidencyTracking()) {
+		uint64_t       total         = 0;
+		uint64_t       resident_sum  = 0;
+		uint64_t       pass2_at      = UINT64_MAX;
+		uint64_t       pass4_in_at   = UINT64_MAX;
+		uint64_t       pass4_any_at  = UINT64_MAX;
+		PhysicalRanges resident_runs;
+
+		for (const auto& [start, available]: m_automatic_free) {
+			total += available;
+			const uint64_t range_end = start + available;
+			if (available >= size) {
+				if (pass4_any_at == UINT64_MAX) {
+					pass4_any_at = start;
+				}
+				if (pass4_in_at == UINT64_MAX && size <= kBlock) {
+					if (start / kBlock == (start + size - 1) / kBlock) {
+						pass4_in_at = start;
+					} else if (const uint64_t aligned = (start / kBlock + 1) * kBlock;
+					           aligned + size <= range_end) {
+						pass4_in_at = aligned;
+					}
+				}
+			}
+
+			uint64_t cur = start;
+			while (cur < range_end) {
+				const uint64_t b   = cur / kBlock;
+				const bool     res = IsAutomaticBlockResident(b);
+				uint64_t       run_end = std::min(range_end, (b + 1) * kBlock);
+				while (run_end < range_end && IsAutomaticBlockResident(run_end / kBlock) == res) {
+					const uint64_t nb = run_end / kBlock;
+					run_end           = std::min(range_end, (nb + 1) * kBlock);
+				}
+				if (res) {
+					const uint64_t run_len = run_end - cur;
+					// Pass 1: lowest-address contiguous placement inside ONE already-resident block.
+					if (size <= kBlock) {
+						const uint64_t first_block_end = std::min(run_end, (cur / kBlock + 1) * kBlock);
+						if (first_block_end - cur >= size) {
+							ranges->emplace_back(cur, size);
+							return take();
+						}
+						const uint64_t next_block_start = (cur / kBlock + 1) * kBlock;
+						if (next_block_start < run_end && run_end - next_block_start >= size) {
+							ranges->emplace_back(next_block_start, size);
+							return take();
+						}
+					}
+					// Pass 2: lowest-address contiguous placement spanning 2+ already-resident blocks.
+					if (pass2_at == UINT64_MAX && run_len >= size) {
+						pass2_at = cur;
+					}
+					resident_sum += run_len;
+					resident_runs.emplace_back(cur, run_len);
+				}
+				cur = run_end;
+			}
+		}
+
+		if (total < size) {
+			return false;
+		}
+		if (pass2_at != UINT64_MAX) {
+			ranges->emplace_back(pass2_at, size);
+			return take();
+		}
+		// Pass 3: bounded scatter-gather across already-resident holes before promoting any new block.
+		if (resident_sum >= size && !resident_runs.empty()) {
+			size_t max_pieces = max_resident_pieces_cfg;
+			if (ReadHostMemAvailableBytesCached() < (uint64_t {2048} << 20u)) {
+				max_pieces = std::max<size_t>(max_pieces, 64);
+			}
+			const size_t k = std::min(resident_runs.size(), max_pieces);
+			auto         by_size_then_addr = [](const auto& a, const auto& b) {
+                return a.second != b.second ? a.second > b.second : a.first < b.first;
+            };
+			if (k < resident_runs.size()) {
+				std::partial_sort(resident_runs.begin(),
+				                  resident_runs.begin() + static_cast<std::ptrdiff_t>(k),
+				                  resident_runs.end(), by_size_then_addr);
+			} else {
+				std::sort(resident_runs.begin(), resident_runs.end(), by_size_then_addr);
+			}
+			uint64_t top_sum = 0;
+			for (size_t i = 0; i < k; ++i) {
+				top_sum += resident_runs[i].second;
+			}
+			if (top_sum >= size) {
+				uint64_t remaining = size;
+				for (size_t i = 0; i < k && remaining != 0; ++i) {
+					const uint64_t length = std::min(remaining, resident_runs[i].second);
+					ranges->emplace_back(resident_runs[i].first, length);
+					remaining -= length;
+				}
+				std::sort(ranges->begin(), ranges->end());
+				return take();
+			}
+		}
+		// Pass 4: lowest-address contiguous range (preferring single-block fit to minimize promotions).
+		if (pass4_in_at != UINT64_MAX) {
+			ranges->emplace_back(pass4_in_at, size);
+			return take();
+		}
+		if (pass4_any_at != UINT64_MAX) {
+			ranges->emplace_back(pass4_any_at, size);
+			return take();
+		}
+		// Pass 5: mixed scatter fallback (largest resident holes first, then lowest non-resident).
+		std::sort(resident_runs.begin(), resident_runs.end(), [](const auto& a, const auto& b) {
+			return a.second != b.second ? a.second > b.second : a.first < b.first;
+		});
+		uint64_t remaining = size;
+		for (const auto& [rs, rlen]: resident_runs) {
+			if (remaining == 0) {
+				break;
+			}
+			const uint64_t length = std::min(remaining, rlen);
+			ranges->emplace_back(rs, length);
+			remaining -= length;
+		}
+		if (remaining > 0) {
+			for (const auto& [start, available]: m_automatic_free) {
+				uint64_t       cur       = start;
+				const uint64_t range_end = start + available;
+				while (cur < range_end && remaining > 0) {
+					const uint64_t b       = cur / kBlock;
+					const uint64_t blk_end = std::min(range_end, (b + 1) * kBlock);
+					if (!IsAutomaticBlockResident(b)) {
+						const uint64_t length = std::min(remaining, blk_end - cur);
+						ranges->emplace_back(cur, length);
+						remaining -= length;
+					}
+					cur = blk_end;
+				}
+				if (remaining == 0) {
+					break;
+				}
+			}
+		}
+		if (remaining == 0) {
+			std::sort(ranges->begin(), ranges->end());
+			PhysicalRanges merged;
+			merged.reserve(ranges->size());
+			for (const auto& [off, len]: *ranges) {
+				if (!merged.empty() && merged.back().first + merged.back().second == off) {
+					merged.back().second += len;
+				} else {
+					merged.emplace_back(off, len);
+				}
+			}
+			*ranges = std::move(merged);
+			return take();
+		}
+		ranges->clear();
+		return false;
+	}
+
+	uint64_t best      = 0;
+	uint64_t best_size = UINT64_MAX;
+	bool     best_in   = false; // fits inside one block
+	uint64_t total     = 0;
 	for (const auto& [start, available]: m_automatic_free) {
 		total += available;
 		if (available < size) {
@@ -1452,6 +1726,58 @@ bool PhysicalMemory::ReserveAutomatic(uint64_t size, PhysicalRanges* ranges) {
 	}
 	ranges->clear();
 	return false;
+}
+
+void PhysicalMemory::CollectDemotableAutomaticBlocks(uint64_t block_size,
+                                                     bool (*is_resident)(uint64_t),
+                                                     uint64_t now_ms, uint64_t cooldown_ms,
+                                                     size_t keep_spare, size_t max_demote,
+                                                     std::vector<uint64_t>* out_blocks) {
+	out_blocks->clear();
+	if (block_size == 0 || is_resident == nullptr || max_demote == 0) {
+		return;
+	}
+	const uint64_t stamp = now_ms == 0 ? 1u : now_ms;
+	const size_t   count = static_cast<size_t>((Size() + block_size - 1) / block_size);
+	if (m_empty_block_size != block_size || m_empty_block_since_ms.size() != count) {
+		m_empty_block_size = block_size;
+		m_empty_block_since_ms.assign(count, 0);
+	}
+	std::vector<uint64_t> empty_resident;
+	for (const auto& [start, available]: m_automatic_free) {
+		const uint64_t end           = start + available;
+		const uint64_t first_aligned = ((start + block_size - 1) / block_size) * block_size;
+		for (uint64_t off = first_aligned; off + block_size <= end; off += block_size) {
+			const uint64_t b = off / block_size;
+			if (b < count && is_resident(b)) {
+				empty_resident.push_back(b);
+			}
+		}
+	}
+	// Reset cooldown stamps for any block no longer wholly free & resident; initialize newly empty ones.
+	size_t er_idx = 0;
+	for (size_t b = 0; b < count; ++b) {
+		if (er_idx < empty_resident.size() && empty_resident[er_idx] == b) {
+			if (m_empty_block_since_ms[b] == 0) {
+				m_empty_block_since_ms[b] = stamp;
+			}
+			++er_idx;
+		} else if (m_empty_block_since_ms[b] != 0) {
+			m_empty_block_since_ms[b] = 0;
+		}
+	}
+	if (empty_resident.size() <= keep_spare) {
+		return;
+	}
+	// Demote from the highest block index downward, keeping the lowest `keep_spare` blocks warm.
+	for (size_t i = empty_resident.size(); i-- > keep_spare && out_blocks->size() < max_demote;) {
+		const uint64_t b     = empty_resident[i];
+		const uint64_t since = m_empty_block_since_ms[b];
+		if (since != 0 && stamp >= since && stamp - since >= cooldown_ms) {
+			out_blocks->push_back(b);
+			m_empty_block_since_ms[b] = 0;
+		}
+	}
 }
 
 void PhysicalMemory::RestoreAutomatic(const PhysicalRanges& ranges) {
@@ -1536,6 +1862,7 @@ bool PhysicalMemory::Release(uint64_t start, size_t len) {
 
 	if (block.kind == AllocationKind::Automatic) {
 		RemoveFreeRange(m_automatic_free, start, len);
+		ClearEmptyBlockMarks(start, len);
 	}
 	if (block.start_addr < start) {
 		it->second.size = start - block.start_addr;
@@ -1566,6 +1893,7 @@ bool PhysicalMemory::Map(uint64_t vaddr, uint64_t phys_addr, size_t len) {
 	m_mappings.emplace_hint(next, vaddr, Mapping {phys_addr, len});
 	AddMappedRefs(phys_addr, len, 1);
 	RemoveFreeRange(m_automatic_free, phys_addr, len);
+	ClearEmptyBlockMarks(phys_addr, len);
 	return true;
 }
 
@@ -2205,19 +2533,96 @@ static void UnmapGpuRanges(const std::vector<VirtualRanges::Range>& ranges) {
 	}
 }
 
+// Demotes unused whole AMM GEM blocks after a cooldown to prevent monotonic GTT growth.
+// Caller holds g_memory_operation_mutex (and must NOT hold g_memory_state_mutex).
+static void MaybeDemoteUnusedAutomaticBlocks(bool urgent = false) {
+#if KYTY_GEM_BACKING_SUPPORTED
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_AMM_DEMOTE");
+		return v == nullptr || v[0] != '0';
+	}();
+	if (!enabled || g_physical_memory == nullptr) {
+		return;
+	}
+	auto* gem = GetGemBacking();
+	if (gem == nullptr) {
+		return;
+	}
+	static uint64_t last_check_ms = 0;
+	const uint64_t  now_ms        = AmmNowMs();
+	if (!urgent && last_check_ms != 0 && now_ms >= last_check_ms && now_ms - last_check_ms < 500) {
+		return;
+	}
+	last_check_ms = now_ms;
+
+	static const uint64_t default_cooldown_ms = [] {
+		const char* v = std::getenv("KYTY_AMM_DEMOTE_COOLDOWN_MS");
+		if (v != nullptr && v[0] != '\0') {
+			return static_cast<uint64_t>(std::strtoull(v, nullptr, 0));
+		}
+		return uint64_t {3000};
+	}();
+	static const size_t default_keep_spare = [] {
+		const char* v = std::getenv("KYTY_AMM_DEMOTE_KEEP_BLOCKS");
+		if (v != nullptr && v[0] != '\0') {
+			return static_cast<size_t>(std::strtoull(v, nullptr, 0));
+		}
+		return size_t {4};
+	}();
+
+	const uint64_t avail_bytes = ReadHostMemAvailableBytesCached();
+	uint64_t       cooldown_ms = default_cooldown_ms;
+	size_t         keep_spare  = default_keep_spare;
+	size_t         max_demote  = 4;
+	if (urgent || avail_bytes < (uint64_t {2048} << 20u)) {
+		cooldown_ms = std::min<uint64_t>(cooldown_ms, 500);
+		keep_spare  = 0;
+		max_demote  = 16;
+	} else if (avail_bytes < (uint64_t {3072} << 20u)) {
+		cooldown_ms = std::min<uint64_t>(cooldown_ms, 1500);
+		keep_spare  = std::min<size_t>(keep_spare, 1);
+		max_demote  = 8;
+	}
+
+	std::vector<uint64_t> demote_blocks;
+	{
+		std::lock_guard state(g_memory_state_mutex);
+		g_physical_memory->CollectDemotableAutomaticBlocks(
+		    Libs::Graphics::NativeGpu::GemBacking::BlockSize(),
+		    [](uint64_t idx) {
+			    auto* g = GetGemBacking();
+			    return g != nullptr && g->IsBlockResident(idx);
+		    },
+		    now_ms, cooldown_ms, keep_spare, max_demote, &demote_blocks);
+	}
+	for (const uint64_t block_idx: demote_blocks) {
+		(void)gem->DemoteBlockIfUnused(block_idx);
+	}
+#else
+	(void)urgent;
+#endif
+}
+
 // Unmaps the ranges from the GPU, releases their owners and applies the caller's commit in one
 // state change, then runs the free callbacks.
 template <typename Commit>
 static void UnmapMemoryOwners(const std::vector<VirtualRanges::Range>& ranges, Commit&& commit) {
 	UnmapGpuRanges(ranges);
+	bool any_direct = false;
 	{
 		std::lock_guard state(g_memory_state_mutex);
 		for (const auto& range: ranges) {
+			if (range.type == VirtualRangeType::Direct) {
+				any_direct = true;
+			}
 			UnmapMemoryOwner(range);
 		}
 		commit();
 	}
 	FreeCallbacks(ranges);
+	if (any_direct) {
+		MaybeDemoteUnusedAutomaticBlocks(false);
+	}
 }
 
 // The ABI entry point and batch operations hold g_memory_operation_mutex.
@@ -2822,6 +3227,9 @@ int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot) {
 		return result;
 	}
 	// The pieces map into the validated reservation.
+#if KYTY_GEM_BACKING_SUPPORTED
+	Libs::Graphics::NativeGpu::GemBacking::DeferVaSync defer_va(GetGemBacking());
+#endif
 	uint64_t mapped = 0;
 	for (const auto& [offset, length]: ranges) {
 		void* address = reinterpret_cast<void*>(vaddr + mapped);
@@ -2829,6 +3237,17 @@ int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot) {
 		// The pool's pages become resident as AMM first maps them, with the allocation's residency (no map budget).
 		if (auto* gem = GetGemBacking(); gem != nullptr && Libs::Graphics::NativeGpu::GemBacking::ResidencyAtAlloc() &&
 		                                 !AutomaticPoolEager()) {
+			const uint64_t block_size = Libs::Graphics::NativeGpu::GemBacking::BlockSize();
+			bool           needs_promote = false;
+			for (uint64_t b = offset / block_size; b <= (offset + length - 1) / block_size; ++b) {
+				if (!gem->IsBlockResident(b)) {
+					needs_promote = true;
+					break;
+				}
+			}
+			if (needs_promote) {
+				MaybeDemoteUnusedAutomaticBlocks(ReadHostMemAvailableBytesCached() < (uint64_t {2048} << 20u));
+			}
 			PromoteDirectMemory(gem, offset, length);
 		}
 #endif
@@ -3063,6 +3482,21 @@ bool TestWindowsBackingViewModes() {
 bool TestGuestFreeRangeBounds() {
 	return GuestFreeRangeContains(0x10000, 0x20000, 0x18000, 0x4000) &&
 	       !GuestFreeRangeContains(0x10000, 0x20000, 0x40000, 0x4000);
+}
+
+void TestSetAutomaticResidencyHook(uint64_t block_size, bool (*is_resident)(uint64_t)) {
+	std::lock_guard lock(g_memory_operation_mutex);
+	g_test_automatic_block_size     = block_size;
+	g_test_automatic_block_resident = is_resident;
+}
+
+void TestCollectDemotableAutomaticBlocks(uint64_t now_ms, uint64_t cooldown_ms, size_t keep_spare,
+                                         size_t max_demote, std::vector<uint64_t>* out_blocks) {
+	std::lock_guard lock(g_memory_operation_mutex);
+	std::lock_guard state(g_memory_state_mutex);
+	g_physical_memory->CollectDemotableAutomaticBlocks(AutomaticBlockSize(), IsAutomaticBlockResident,
+	                                                   now_ms, cooldown_ms, keep_spare, max_demote,
+	                                                   out_blocks);
 }
 #endif
 
@@ -3567,6 +4001,9 @@ int CommitAmmMemory(uint64_t vaddr, size_t size, int type, int prot) {
 
 	std::vector<VirtualRanges::Range> ranges;
 	g_virtual_ranges->QueryFragments(vaddr, size, &ranges);
+#if KYTY_GEM_BACKING_SUPPORTED
+	Libs::Graphics::NativeGpu::GemBacking::DeferVaSync defer_va(GetGemBacking());
+#endif
 	auto commit = [&](uint64_t start, uint64_t length) {
 		return length == 0 ? OK : MapAutomaticMemory(start, length, type, prot);
 	};
@@ -3610,6 +4047,9 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 	}
 
 	int processed = 0;
+#if KYTY_GEM_BACKING_SUPPORTED
+	Libs::Graphics::NativeGpu::GemBacking::DeferVaSync defer_va(num_entries > 1 ? GetGemBacking() : nullptr);
+#endif
 
 	for (int i = 0; i < num_entries; i++, processed++) {
 		auto* entry = &entries[i];
