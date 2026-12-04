@@ -1,5 +1,6 @@
 #include "libs/dualSenseHaptics.h"
 
+#include "common/liveFlags.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
 #include "libs/dualSenseBluetooth.h"
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -29,6 +31,20 @@ struct Stream {
 	uint16_t                    motor_high = 0;
 	uint64_t                    motor_ms   = 0;
 	bool                        motor_logged = false;
+	// "[pad-audio]" line in live.log every STAT_MS: what the title sends to the pad (before and after its volume and
+	// gains, per side), so a silent side can be told from a zero gain without the full log.
+	struct {
+		uint64_t start_ms      = 0;
+		uint64_t blocks        = 0;
+		uint64_t frames        = 0;
+		uint64_t left_to_right = 0; // speaker blocks played from the left side (right silent)
+		double   raw_sq[2]     = {0.0, 0.0};
+		double   out_sq[2]     = {0.0, 0.0};
+		uint32_t channels      = 0;
+		int      volume[2]     = {0, 0};
+		float    gain[2]       = {1.0f, 1.0f};
+		float    scale         = 1.0f; // the pad's speaker volume or vibration intensity setting
+	} stat;
 };
 
 namespace {
@@ -39,6 +55,32 @@ constexpr uint32_t MAX_QUEUE_MS = 80;
 // than some Bluetooth links carry: BlueZ drops the controller, bluez#2431). Its haptics drive the rumble motors instead, at
 // most every MOTOR_MIN_MS, and its speaker plays nothing. USB is unchanged.
 constexpr uint64_t MOTOR_MIN_MS = 50;
+constexpr uint64_t STAT_MS      = 10000;
+
+void StatLine(Stream* stream, int controller, bool wireless) {
+	auto&          s   = stream->stat;
+	const uint64_t now = SDL_GetTicks();
+	if (s.start_ms == 0) {
+		s.start_ms = now;
+	}
+	if (now - s.start_ms < STAT_MS || s.frames == 0) {
+		return;
+	}
+	const auto rms = [&](double sq) { return std::sqrt(sq / static_cast<double>(s.frames)); };
+	char       line[384];
+	std::snprintf(line, sizeof(line),
+	              "[pad-audio] %s controller=%d %s window=%.1fs blocks=%llu ch=%u rms_in L/R=%.4f/%.4f rms_out L/R=%.4f/%.4f "
+	              "volume=%d/%d gain=%.2f/%.2f scale=%.2f right_from_left=%llu",
+	              stream->speaker ? "speaker" : "haptics", controller, wireless ? "bluetooth" : "usb",
+	              static_cast<double>(now - s.start_ms) / 1000.0, static_cast<unsigned long long>(s.blocks), s.channels,
+	              rms(s.raw_sq[0]), rms(s.raw_sq[1]), rms(s.out_sq[0]), rms(s.out_sq[1]), s.volume[0], s.volume[1],
+	              static_cast<double>(s.gain[0]), static_cast<double>(s.gain[1]), static_cast<double>(s.scale),
+	              static_cast<unsigned long long>(s.left_to_right));
+	Common::Live::Stat(line);
+	s          = {};
+	s.start_ms = now;
+}
+
 bool BluetoothHapticsOff() {
 	static const bool off = [] {
 		const char* v = SDL_getenv("KYTY_DUALSENSE_BT_HAPTICS");
@@ -443,20 +485,47 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 	const uint32_t output_channels = wireless ? 2 : 4;
 	const uint32_t channel_offset  = wireless || stream->speaker ? 0 : 2;
 	stream->buffer.assign(static_cast<size_t>(frames) * output_channels, 0.0f);
-	bool audible = false;
+	bool  audible = false;
+	float peak[2] = {0.0f, 0.0f};
 	for (uint32_t frame = 0; frame < frames; frame++) {
 		for (uint32_t ch = 0; ch < 2; ch++) {
 			const auto src_ch = channels == 1 ? 0 : ch;
 			const auto index  = (static_cast<size_t>(first_frame) + frame) * channels + src_ch;
 			float      value  = is_float ? static_cast<const float*>(data)[index]
 			                             : static_cast<const int16_t*>(data)[index] / 32768.0f;
+			stream->stat.raw_sq[ch] += static_cast<double>(value) * value;
 			value *= volume[src_ch] / 32768.0f * gain * (gains != nullptr ? gains[src_ch] : 1.0f);
+			stream->stat.out_sq[ch] += static_cast<double>(value) * value;
 			// USB places the speaker in front and the actuators in back; Bluetooth takes stereo.
 			stream->buffer[static_cast<size_t>(frame) * output_channels + ch + channel_offset] =
 			    value;
+			if (std::isfinite(value)) {
+				peak[ch] = std::max(peak[ch], std::fabs(value));
+			}
 			audible |= std::isfinite(value) && std::fabs(value) > 1.0f / 1024;
 		}
 	}
+	// The DualSense has one mono speaker, fed from the right channel of the speaker pair (RouteSpeaker). Titles fill
+	// a stereo speaker port differently: PPSA38500 writes its phone and police scanner audio to the left side only and
+	// leaves the right one silent, so the speaker stayed mute. A block whose right side is silent while the left one is
+	// not plays the left one on both; a title that feeds the right side (ASTRO BOT) is unchanged.
+	constexpr float kSilent = 1.0f / 65536;
+	if (stream->speaker && peak[1] <= kSilent && peak[0] > kSilent) {
+		for (uint32_t frame = 0; frame < frames; frame++) {
+			float* out = &stream->buffer[static_cast<size_t>(frame) * output_channels];
+			out[1]     = out[0];
+		}
+		stream->stat.left_to_right++;
+	}
+	stream->stat.blocks++;
+	stream->stat.frames += frames;
+	stream->stat.channels  = channels;
+	stream->stat.volume[0] = volume[0];
+	stream->stat.volume[1] = volume[channels > 1 ? 1 : 0];
+	stream->stat.gain[0]   = gains != nullptr ? gains[0] : 1.0f;
+	stream->stat.gain[1]   = gains != nullptr ? gains[channels > 1 ? 1 : 0] : 1.0f;
+	stream->stat.scale     = gain;
+	StatLine(stream, controller, wireless);
 	const auto queued_us =
 	    wireless ? DualSenseBluetooth::Queue(stream->bluetooth, stream->buffer.data(), frames)
 	             : QueueUsbAudio(stream, frames);
