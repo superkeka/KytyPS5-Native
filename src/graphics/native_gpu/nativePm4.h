@@ -806,6 +806,15 @@ void SetFlattenBranchLog(std::FILE* f);
 // The inlining's waits for a REWIND's valid bit (WaitRewindValid): how many, their time and the longest, in us.
 extern std::atomic<uint64_t> g_flatten_rewind_waits, g_flatten_rewind_us, g_flatten_rewind_max_us;
 extern std::atomic<double>   g_flatten_rewind_seen; // CLOCK_MONOTONIC s when the last waited-on REWIND was seen valid
+// Invoked once before WaitRewindValid sleeps on an invalid REWIND (so the backend can release an open gfx stream).
+using BeforeRewindWaitFn = void (*)();
+void SetBeforeRewindWait(BeforeRewindWaitFn fn);
+// Cuts a flattened graphics buffer into [begin, end) chunks at packet boundaries, never splitting inside
+// COND_EXEC ranges, WaitFlipGroupDw sequences, or active SET_PREDICATION ranges.
+// When `guest_marks` is true, cuts at `marks` once a chunk reaches `guest_min_dw`, or when `max_guest_dw`
+// is non-zero and a single segment reaches `max_guest_dw`. Otherwise cuts every `fixed_dw` dwords.
+void SplitDcbChunks(std::span<const uint32_t> whole, std::span<const uint32_t> marks, bool guest_marks, uint32_t guest_min_dw,
+                    uint32_t fixed_dw, uint32_t max_guest_dw, std::vector<std::pair<uint32_t, uint32_t>>* chunks);
 
 // What the backend knows about labels beyond the buffer being translated.
 class LabelOracle {

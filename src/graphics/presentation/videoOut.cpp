@@ -1636,6 +1636,7 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 			(void)m_presenter.Renderer().InvalidateMemory(source_info.data.address, source_info.data.size,
 			                                              Graphics::NativeGpu::PrimaryRendering());
 		}
+		Graphics::NativeGpu::ShadowYieldGfxRing();
 		const auto prepare_t0 = std::chrono::steady_clock::now();
 		frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset);
 		Graphics::NativeGpu::ShadowFlipStats(
