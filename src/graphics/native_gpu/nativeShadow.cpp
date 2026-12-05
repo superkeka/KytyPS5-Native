@@ -1834,6 +1834,9 @@ public:
 					}
 					m_unmet_by_addr.erase(it);
 				}
+				if (m_last_label.size() > 65536) {
+					m_last_label.clear();
+				}
 				m_last_label[a] = v;
 			}
 			for (const auto& w: result.unmet_waits) {
@@ -3285,6 +3288,16 @@ public:
 				}
 			}
 #if defined(__GLIBC__)
+			// Periodically return freed pages from glibc arenas to Linux via MADV_DONTNEED so
+			// cross-thread heap churn cannot accumulate into hundreds of MiB over multi-hour runs.
+			static const bool trim_on = [] {
+				const char* v = std::getenv("KYTY_MALLOC_TRIM");
+				return v == nullptr || v[0] != '0';
+			}();
+			static uint32_t trim_reports = 0;
+			if (trim_on && (++trim_reports % 3u) == 0u) {
+				::malloc_trim(0);
+			}
 			if (EnvOn("KYTY_NATIVE_GPU_MALLOC_STATS")) {
 				const struct mallinfo2 mi = mallinfo2();
 				std::fprintf(stderr, "native shadow: host malloc: %zu MiB in arenas, %zu MiB mmapped, %zu MiB in use\n",

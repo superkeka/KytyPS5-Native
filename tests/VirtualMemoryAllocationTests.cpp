@@ -3873,6 +3873,116 @@ void TestAutomaticMemoryFragmentedMap() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+void TestAutomaticMemoryResidentPackingAndDemotion() {
+	using namespace Libs::LibKernel::Memory;
+	const char*        test  = "AutomaticMemoryResidentPackingAndDemotion";
+	constexpr uint64_t block = 0x200000;
+	constexpr uint64_t half  = block / 2;
+	constexpr uint64_t base  = kExtendedMemoryBase + 0x24000000;
+	const auto         end   = static_cast<int64_t>(KernelGetDirectMemorySize());
+	int64_t            phys  = -1;
+	CheckOk(test, AllocateDirectMemory(0, end, block * 8, block, 0, &phys, true),
+	        "allocate 8-block automatic pool");
+	const uint64_t phys_u     = static_cast<uint64_t>(phys);
+	const uint64_t base_block = phys_u / block;
+
+	static uint64_t s_base_block    = 0;
+	static uint64_t s_resident_mask = 0;
+	s_base_block                    = base_block;
+	s_resident_mask                 = 0x0Full; // blocks 0..3 resident, 4..7 unpromoted
+	auto is_res = [](uint64_t idx) -> bool {
+		return idx >= s_base_block && idx - s_base_block < 64 &&
+		       ((s_resident_mask >> (idx - s_base_block)) & 1ull) != 0;
+	};
+	TestSetAutomaticResidencyHook(block, is_res);
+
+	// Pass 1: lowest resident block first and reuse at lowest offset.
+	CheckOk(test, MapAutomaticMemory(base, half, SceKernelMtypeC, SceKernelProtCpuRw), "pass1 map 0");
+	CheckOk(test, MapAutomaticMemory(base + block, half, SceKernelMtypeC, SceKernelProtCpuRw), "pass1 map 1");
+	Check(test, Query(test, base).offset == phys_u && Query(test, base + block).offset == phys_u + half,
+	      "pass1 did not pack into lowest resident block");
+	CheckOk(test, UnmapAmmMemory(base, half), "pass1 unmap 0");
+	CheckOk(test, MapAutomaticMemory(base + block * 2, half, SceKernelMtypeC, SceKernelProtCpuRw),
+	        "pass1 reuse 0");
+	Check(test, Query(test, base + block * 2).offset == phys_u,
+	      "pass1 did not reuse freed low hole in lowest resident block");
+	CheckOk(test, UnmapAmmMemory(base, block * 3), "pass1 cleanup");
+
+	// Pass 2: contiguous span across 2 resident blocks beats jumping to unpromoted blocks 4..7.
+	for (uint64_t i = 0; i < 8; ++i) {
+		CheckOk(test, MapAutomaticMemory(base + i * block, half, SceKernelMtypeC, SceKernelProtCpuRw),
+		        "pass2 fill");
+	}
+	CheckOk(test, UnmapAmmMemory(base + 1 * block, half), "pass2 free b0 upper");
+	CheckOk(test, UnmapAmmMemory(base + 2 * block, half), "pass2 free b1 lower");
+	CheckOk(test, UnmapAmmMemory(base + 5 * block, half), "pass2 free b2 upper");
+	CheckOk(test, UnmapAmmMemory(base + 7 * block, half), "pass2 free b3 upper");
+	CheckOk(test, MapAutomaticMemory(base + 10 * block, block, SceKernelMtypeC, SceKernelProtCpuRw),
+	        "pass2 cross-block map");
+	{
+		const auto q = Query(test, base + 10 * block);
+		Check(test,
+		      q.start == base + 10 * block && q.end == base + 11 * block && q.offset == phys_u + half,
+		      "pass2 jumped to unpromoted block instead of contiguous resident span");
+	}
+	CheckOk(test, UnmapAmmMemory(base, block * 12), "pass2 cleanup");
+
+	// Pass 3: bounded scatter across separated resident holes beats promoting unpromoted blocks 4..7.
+	for (uint64_t i = 0; i < 8; ++i) {
+		CheckOk(test, MapAutomaticMemory(base + i * block, half, SceKernelMtypeC, SceKernelProtCpuRw),
+		        "pass3 fill");
+	}
+	CheckOk(test, UnmapAmmMemory(base + 1 * block, half), "pass3 free b0 upper");
+	CheckOk(test, UnmapAmmMemory(base + 3 * block, half), "pass3 free b1 upper");
+	CheckOk(test, UnmapAmmMemory(base + 5 * block, half), "pass3 free b2 upper");
+	CheckOk(test, UnmapAmmMemory(base + 7 * block, half), "pass3 free b3 upper");
+	CheckOk(test, MapAutomaticMemory(base + 10 * block, half * 3, SceKernelMtypeC, SceKernelProtCpuRw),
+	        "pass3 resident scatter");
+	Check(test,
+	      Query(test, base + 10 * block).offset == phys_u + half &&
+	          Query(test, base + 10 * block + half).offset == phys_u + block + half &&
+	          Query(test, base + 10 * block + half * 2).offset == phys_u + block * 2 + half,
+	      "pass3 did not scatter across resident holes in ascending order");
+
+	// Pass 4: once resident free space (1 MiB) cannot fit 2 MiB, fall back cleanly to lowest unpromoted block (b4).
+	CheckOk(test, MapAutomaticMemory(base + 14 * block, block, SceKernelMtypeC, SceKernelProtCpuRw),
+	        "pass4 unpromoted fallback");
+	Check(test, Query(test, base + 14 * block).offset == phys_u + block * 4,
+	      "pass4 did not allocate from lowest unpromoted block");
+
+	// Layer 2: empty-block cooldown, spare cushion, highest-index-first ordering, and reuse cooldown reset.
+	CheckOk(test, UnmapAmmMemory(base + block, block * 16), "demote leave only b0[0..half) live");
+	s_resident_mask = 0x1Full; // b0..b4 resident; b0 partially live, b1..b4 wholly empty
+	std::vector<uint64_t> demote;
+	TestCollectDemotableAutomaticBlocks(1000, 3000, 1, 4, &demote);
+	Check(test, demote.empty(), "demote fired before cooldown elapsed (initial stamp)");
+	TestCollectDemotableAutomaticBlocks(3999, 3000, 1, 4, &demote);
+	Check(test, demote.empty(), "demote fired 1 ms before cooldown");
+	TestCollectDemotableAutomaticBlocks(4000, 3000, 1, 2, &demote);
+	Check(test, demote == std::vector<uint64_t> {base_block + 4, base_block + 3},
+	      "demote did not select highest empty blocks first while respecting keep_spare and max_demote");
+
+	// Mark b4 and b3 demoted; occupy b1 (2 MiB) and b2 (2 MiB, since b0 only has 1 MiB free) so b2's cooldown resets.
+	s_resident_mask = 0x07ull; // b0..b2 resident
+	CheckOk(test, MapAutomaticMemory(base + 2 * block, block, SceKernelMtypeC, SceKernelProtCpuRw),
+	        "occupy b1");
+	CheckOk(test, MapAutomaticMemory(base + 3 * block, block, SceKernelMtypeC, SceKernelProtCpuRw),
+	        "touch b2 to reset cooldown");
+	Check(test, Query(test, base + 3 * block).offset == phys_u + block * 2,
+	      "expected second 2 MiB map to land in b2");
+	CheckOk(test, UnmapAmmMemory(base + 2 * block, block * 2), "release b1 and b2");
+	TestCollectDemotableAutomaticBlocks(4500, 3000, 1, 4, &demote);
+	Check(test, demote.empty(), "demote did not reset cooldown after b2 was reused");
+	TestCollectDemotableAutomaticBlocks(7500, 3000, 1, 4, &demote);
+	Check(test, demote == std::vector<uint64_t> {base_block + 2},
+	      "demote did not pick b2 after fresh cooldown while keeping b1 warm");
+
+	CheckOk(test, UnmapAmmMemory(base, block * 16), "final unmap");
+	TestSetAutomaticResidencyHook(0, nullptr);
+	CheckOk(test, KernelCheckedReleaseDirectMemory(phys, block * 8), "release 8-block automatic pool");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestMemoryPoolReserveInsideReservation() {
 	const char*        test  = "MemoryPoolReserveInsideReservation";
 	constexpr uint64_t len   = SceKernelMemoryPoolReserveLen;
@@ -5881,6 +5991,7 @@ int main(int argc, char** argv) {
 		RunTest(TestDirectMappingNamesTypesAndValidation);
 		RunTest(TestAutomaticMemoryReuseAndAliases);
 		RunTest(TestAutomaticMemoryFragmentedMap);
+		RunTest(TestAutomaticMemoryResidentPackingAndDemotion);
 		RunTest(TestFragmentedMemoryPoolBacking);
 		RunTest(TestMemoryPoolMiddleDecommitAndReuse);
 		RunTest(TestMemoryPoolMultiRangeDecommit);
@@ -6044,6 +6155,7 @@ int main(int argc, char** argv) {
 	RunTest(TestExtendedAndUserMappingsDoNotAlias);
 	RunTest(TestAutomaticMemoryReuseAndAliases);
 	RunTest(TestAutomaticMemoryFragmentedMap);
+	RunTest(TestAutomaticMemoryResidentPackingAndDemotion);
 	RunTest(TestMemoryPoolReserveInsideReservation);
 	RunTest(TestMemoryPoolAlignmentContracts);
 	RunTest(TestProsperoSampleMemoryPoolExpandCommit);

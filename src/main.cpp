@@ -11,10 +11,14 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string_view>
 #include <vector>
 #include <magic_enum.hpp>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 using namespace Common;
 using namespace Emulator;
@@ -541,6 +545,13 @@ int wmain(int argc, wchar_t* argv[]) {
 #else
 
 int main(int argc, char* argv[]) {
+#if defined(__GLIBC__)
+	// Cap glibc arenas before threads start so cross-thread producer/consumer malloc/free across
+	// ~90 emulator threads does not spawn dozens of fragmented 64 MiB arenas over multi-hour runs.
+	if (std::getenv("MALLOC_ARENA_MAX") == nullptr) {
+		::mallopt(M_ARENA_MAX, 4);
+	}
+#endif
 	// Line by line: a run that stops by a signal or a fault must not lose what is still in the buffer.
 	std::setvbuf(stdout, nullptr, _IOLBF, 0);
 
