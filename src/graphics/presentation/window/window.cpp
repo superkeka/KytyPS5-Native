@@ -805,6 +805,17 @@ static void WindowCreate(WindowContext& context) {
 	if (Config::RenderDocEnabled()) {
 		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,wayland");
 	}
+	// SDL3's Linux libudev HIDAPI monitor subscribes to every udev subsystem unfiltered, so an
+	// unrelated flapping USB device (e.g., a USB Wi-Fi dongle) triggers full HIDAPI/libusb
+	// re-enumeration while holding SDL_LockJoysticks() (stalling guest pad calls for ~1 s).
+	// Using /dev hidraw* inotify (HIDAPI_UDEV=0) + native hidraw (HIDAPI_LIBUSB=0) preserves
+	// instant USB/Bluetooth gamepad hotplug while ignoring non-HID USB churn.
+	if (std::getenv("SDL_HIDAPI_UDEV") == nullptr) {
+		SDL_SetHint(SDL_HINT_HIDAPI_UDEV, "0");
+	}
+	if (std::getenv("SDL_HIDAPI_LIBUSB") == nullptr) {
+		SDL_SetHint(SDL_HINT_HIDAPI_LIBUSB, "0");
+	}
 #endif
 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
 		EXIT("%s\n", SDL_GetError());
