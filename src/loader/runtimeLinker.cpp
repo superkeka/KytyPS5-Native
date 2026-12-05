@@ -722,7 +722,7 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 	    info->type == Common::HostException::ExceptionType::AccessViolation &&
 	    info->trap_number == 13;
 
-	// `int 0x41` (cd 41) is how the PS5 titles seen so far (RAGE) raise a fatal assert. User mode
+	// `int 0x41` (cd 41) is how some PS5 titles raise a fatal assert. User mode
 	// reaches the kernel-only vector as #GP with error code (0x41 << 3) | 2 = 0x20a.
 	const bool guest_int41 = general_protection && IsReadableRange(info->exception_address, 2) &&
 	                         reinterpret_cast<const uint8_t*>(info->exception_address)[0] == 0xcd &&
