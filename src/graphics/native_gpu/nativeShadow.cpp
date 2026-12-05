@@ -2332,13 +2332,22 @@ public:
 			return false;
 		}
 		auto& slot = m_display_copies[index];
+		// A buffer registered again as the same surface keeps how the title drew it with DCC: that is learned when
+		// the title next sets up the target, which a title that only changes its mode may not do after registering.
+		// Registered as another surface (size, format, tiling, metadata), what was learned no longer describes it.
+		const auto&    old   = slot.surface;
+		const bool     same  = old.address == s.address && old.size == s.size && old.metadata == s.metadata &&
+		                       old.metadata_size == s.metadata_size && old.width == s.width && old.height == s.height &&
+		                       old.format == s.format && old.tile_mode == s.tile_mode;
+		const uint64_t dcc   = same ? slot.dcc.load(std::memory_order_relaxed) : 0;
+		const uint64_t dcc67 = same ? slot.dcc67.load(std::memory_order_relaxed) : 0;
 		slot.seq.fetch_add(1, std::memory_order_acq_rel);
 		slot.source.store(0, std::memory_order_release);
 		slot.surface   = s;
 		slot.installed = false;
 		slot.resident.store(false, std::memory_order_relaxed);
-		slot.dcc.store(0, std::memory_order_relaxed);
-		slot.dcc67.store(0, std::memory_order_relaxed);
+		slot.dcc.store(dcc, std::memory_order_relaxed);
+		slot.dcc67.store(dcc67, std::memory_order_relaxed);
 		slot.plain.store(s.plain, std::memory_order_relaxed);
 		slot.label.store(s.label, std::memory_order_relaxed);
 		InstallDisplayCopyLocked(index);
