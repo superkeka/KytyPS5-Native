@@ -1236,9 +1236,15 @@ static bool LogThreads() {
 // time: FIFO or round robin, a smaller priority number first, FIFO not sliced, with the CPU masks that only
 // work together with those priorities. A title's levels are ranked into the host's: 699 and 700 stay apart
 // as a linear map of 512 levels into 98 would not keep them. Guest threads keep to the 13 CPUs a title
-// sees (with fewer host CPUs, all but 3) and every other thread of the process to the remaining ones, as
-// the PS5 keeps its last 3 CPUs for the system: a spinning job worker cannot starve the threads that serve
-// it, and a host thread started from a guest call neither stays real time nor keeps the guest's mask.
+// sees and every other thread of the process to the remaining ones, as the PS5 keeps its last 3 CPUs for
+// the system: a spinning job worker cannot starve the threads that serve it, and a host thread started
+// from a guest call neither stays real time nor keeps the guest's mask.
+//
+// The masks name the PS5's CPUs, so all of this needs host CPUs 0-15. With fewer, or with holes (the BC-250 resumed
+// from S3 has CPUs 0-5,8-13), masks for missing CPUs would fold onto the few that are left, and strict levels on a shared
+// CPU let a spinning thread starve one of lower level for good: when that one holds the process's mmap_lock, every page
+// fault of every other thread waits behind it. There it stays off with a message, and KYTY_THREAD_LAYOUT still splits
+// the CPUs the process has: the first ones for the title's threads, anywhere on them, the last 3 for Kyty's.
 //
 // It needs RLIMIT_RTPRIO of at least 98 or CAP_SYS_NICE, and is left off with a message otherwise (threads then run as
 // before, wherever the host puts them, unless KYTY_THREAD_LAYOUT asks for the layout alone). Round
@@ -1258,8 +1264,53 @@ struct GuestRtState {
 	std::vector<Pthread> threads;
 	uint64_t             guest_mask = 0;
 	cpu_set_t            host_cpus {};
-	bool                 priorities = false; // KYTY_THREAD_RT: the PS5's priorities as real-time levels
+	bool                 priorities  = false; // KYTY_THREAD_RT: the PS5's priorities as real-time levels
+	bool                 title_masks = false; // the title's own masks, on the PS5's CPUs only
 };
+
+// The CPUs the process may run on, as found at its start.
+struct HostCpus {
+	cpu_set_t set {};
+	int       count = 0;
+	int       last  = -1;    // the highest of them
+	bool      ps5   = false; // CPUs 0-15 all there, so guest CPU n can be host CPU n
+	char      list[160] {};  // as "0-5,8-13"
+};
+
+static const HostCpus& GetHostCpus() {
+	static const HostCpus cpus = [] {
+		HostCpus h;
+		if (sched_getaffinity(0, sizeof(h.set), &h.set) != 0) {
+			CPU_ZERO(&h.set);
+			std::snprintf(h.list, sizeof(h.list), "unknown (%s)", std::strerror(errno));
+			return h;
+		}
+		std::vector<int> v;
+		for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+			if (CPU_ISSET(cpu, &h.set)) {
+				v.push_back(cpu);
+			}
+		}
+		h.count = static_cast<int>(v.size());
+		h.last  = v.empty() ? -1 : v.back();
+		h.ps5   = true;
+		for (int cpu = 0; cpu < 16; cpu++) {
+			h.ps5 = h.ps5 && CPU_ISSET(cpu, &h.set);
+		}
+		std::string s;
+		for (size_t i = 0; i < v.size();) {
+			size_t j = i;
+			while (j + 1 < v.size() && v[j + 1] == v[j] + 1) {
+				j++;
+			}
+			s += (s.empty() ? "" : ",") + std::to_string(v[i]) + (j > i ? "-" + std::to_string(v[j]) : "");
+			i = j + 1;
+		}
+		std::snprintf(h.list, sizeof(h.list), "%s", s.c_str());
+		return h;
+	}();
+	return cpus;
+}
 
 // KYTY_THREAD_LAYOUT: the PS5's CPU layout without real-time priorities (the launcher's user manager gives none). =host:
 // Kyty's own threads on CPUs 13-15, as the PS5 keeps them for the system, the title's threads on 0-12 wherever the host
@@ -1347,14 +1398,22 @@ static void GuestRtKeepHostThreadsOff() {
 static bool GuestRtOn() {
 	static const bool on = [] {
 		const char* v  = std::getenv("KYTY_THREAD_RT");
-		const bool  rt = v == nullptr || v[0] != '0';
+		bool        rt = v == nullptr || v[0] != '0';
 		if (!rt && GuestLayoutMode() == 0) {
 			return false;
 		}
-		const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-		if (cpus < 4 || cpus > 64) {
-			std::fprintf(stderr, "KYTY_THREAD_RT/LAYOUT: left off with %ld CPUs\n", cpus);
+		const auto& host = GetHostCpus();
+		if (host.count < 4 || host.last >= 64) {
+			std::fprintf(stderr, "KYTY_THREAD_RT/LAYOUT: left off with CPUs %s\n", host.list);
 			return false;
+		}
+		if (rt && !host.ps5) {
+			std::fprintf(stderr, "KYTY_THREAD_RT: left off with CPUs %s, the PS5's levels need its masks on CPUs 0-15\n",
+			             host.list);
+			if (GuestLayoutMode() == 0) {
+				return false;
+			}
+			rt = false;
 		}
 
 		if (rt) {
@@ -1377,16 +1436,25 @@ static bool GuestRtOn() {
 			}
 		}
 
-		const auto guest_cpus = std::min<uint64_t>(GUEST_RT_TITLE_CPUS, static_cast<uint64_t>(cpus) - 3);
-		g_guest_rt.guest_mask = (uint64_t {1} << guest_cpus) - 1;
+		const auto guest_cpus = std::min<uint64_t>(GUEST_RT_TITLE_CPUS, static_cast<uint64_t>(host.count) - 3);
+		g_guest_rt.guest_mask = 0;
 		CPU_ZERO(&g_guest_rt.host_cpus);
-		for (long cpu = static_cast<long>(guest_cpus); cpu < cpus; cpu++) {
-			CPU_SET(cpu, &g_guest_rt.host_cpus);
+		uint64_t taken = 0;
+		for (int cpu = 0; cpu <= host.last; cpu++) {
+			if (!CPU_ISSET(cpu, &host.set)) {
+				continue;
+			}
+			if (taken++ < guest_cpus) {
+				g_guest_rt.guest_mask |= uint64_t {1} << static_cast<uint64_t>(cpu);
+			} else {
+				CPU_SET(cpu, &g_guest_rt.host_cpus);
+			}
 		}
-		std::fprintf(stderr, "KYTY_THREAD_RT/LAYOUT: guest CPUs 0x%llx of %ld, Kyty threads on the rest, %s, %s\n",
-		             static_cast<unsigned long long>(g_guest_rt.guest_mask), cpus,
+		g_guest_rt.title_masks = host.ps5 && GuestLayoutMode() != 2;
+		std::fprintf(stderr, "KYTY_THREAD_RT/LAYOUT: guest CPUs 0x%llx of %s, Kyty threads on the rest, %s, %s\n",
+		             static_cast<unsigned long long>(g_guest_rt.guest_mask), host.list,
 		             g_guest_rt.priorities ? "real-time priorities" : "no real-time priorities",
-		             GuestLayoutMode() == 2 ? "title threads anywhere on the guest CPUs" : "title threads on their own masks");
+		             g_guest_rt.title_masks ? "title threads on their own masks" : "title threads anywhere on the guest CPUs");
 		std::thread(GuestRtKeepHostThreadsOff).detach();
 		return true;
 	}();
@@ -1494,25 +1562,25 @@ static void GuestRtEndBoost(Pthread /*thread*/) {}
 // masks 1 << n), each keep a CPU of their own, and a worker that spins does not take the time of the one that records
 // and submits the frame, which on 3.11 got about half a CPU and doubled the submission's wall time. CPUs 13-15, which
 // the PS5 keeps for the system, stay for Kyty's own threads. Bits past the host's CPUs are left out; a mask with none
-// left is not applied.
+// left is not applied. Without host CPUs 0-15 (the BC-250 resumed from S3) the title's masks are not applied at all.
 static void ApplyGuestAffinity(pthread_t p, KernelCpumask mask) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 	static const bool on = [] {
 		const char* v = std::getenv("KYTY_THREAD_AFFINITY");
 		return v != nullptr && v[0] == '1';
 	}();
-	static const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
 	if (GuestRtOn()) {
 		const auto usable = mask & g_guest_rt.guest_mask;
-		mask              = usable != 0 && GuestLayoutMode() != 2 ? usable : g_guest_rt.guest_mask;
-	} else if (!on || mask == 0) {
+		mask              = usable != 0 && g_guest_rt.title_masks ? usable : g_guest_rt.guest_mask;
+	} else if (!on || mask == 0 || !GetHostCpus().ps5) {
 		return;
 	}
-	cpu_set_t set;
+	const auto& host = GetHostCpus();
+	cpu_set_t   set;
 	CPU_ZERO(&set);
 	int n = 0;
-	for (long i = 0; i < 64 && i < cpus && i < CPU_SETSIZE; i++) {
-		if (((mask >> static_cast<uint64_t>(i)) & 1u) != 0) {
+	for (int i = 0; i < 64 && i < CPU_SETSIZE; i++) {
+		if (((mask >> static_cast<uint64_t>(i)) & 1u) != 0 && CPU_ISSET(i, &host.set)) {
 			CPU_SET(i, &set);
 			n++;
 		}
