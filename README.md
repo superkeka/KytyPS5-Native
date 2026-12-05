@@ -39,7 +39,11 @@ Each game has a page in the plugin, also opened from the game's menu in the libr
 (KytyPS5-Native...): its patches (cheats from the
 [HEN Cheats Collection](https://github.com/TeeKay87/HEN-Cheats-Collection) made for the game's exact
 version) and its add-ons, each with a switch, and the game's own settings: its present mode
-(Mailbox by default; FIFO suits a game that runs faster than the display).
+(Mailbox by default; FIFO suits a game that runs faster than the display) and its audio output
+channels (stereo, 5.1 or 7.1; by default the output device's, so SteamOS's setting, which can also
+be set for every game in the plugin's Audio tab). The channels are read when the game starts: if the
+default output is switched while a game runs (stereo HDMI to a 5.1 sink, say), the game keeps mixing for
+the old layout until it is restarted.
 
 ### Other systems
 
