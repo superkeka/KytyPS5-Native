@@ -131,6 +131,53 @@ void Convolves(uint32_t block, uint32_t ring_blocks, uint32_t filter_blocks, uin
 	std::free(time_taps);
 }
 
+void EvictionKeepsConvolutionExact() {
+	// Exercise >256 unique history/filter addresses so LRU eviction runs and verify recomputation stays exact.
+	constexpr uint32_t block  = 128;
+	constexpr uint32_t blocks = 2;
+	float*             fresh  = Blocks(block);
+	float*             out_buf = Blocks(2 * block);
+	float*             played  = out_buf + block;
+	for (uint32_t i = 0; i < block; ++i) {
+		fresh[i] = (i == 0) ? 1.0f : 0.0f;
+	}
+	std::vector<float*> rings;
+	std::vector<float*> taps_list;
+	rings.reserve(300);
+	taps_list.reserve(300);
+	for (uint32_t n = 0; n < 300; ++n) {
+		float* ring = Blocks(static_cast<size_t>(blocks) * block);
+		float* taps = Blocks(static_cast<size_t>(blocks) * block);
+		taps[0]     = 0.5f;
+		rings.push_back(ring);
+		taps_list.push_back(taps);
+
+		ReverbBuffer        history {ring, nullptr};
+		const ReverbBuffer* history_p = &history;
+		const void*         fresh_p   = fresh;
+		ReverbInput         input {block, blocks, 1, 1, 0, 0, &history_p, &fresh_p};
+		ReverbBuffer        tap_buffer {taps, nullptr};
+		const ReverbBuffer* tap_p = &tap_buffer;
+		ReverbFilter        filter {block, blocks, 1, 1, nullptr, &tap_p};
+		void*               transform_p = out_buf;
+		void*               played_p    = played;
+		ReverbOutput        output {block, 1, &transform_p, &played_p};
+		const void*         filters[1] = {&filter};
+		void*               outputs[1] = {&output};
+		const float         gain       = 1.0f;
+		Check(Acm::AcmConvReverbSharedInput(nullptr, 1, &input, 1, filters, &gain, outputs) == 0,
+		      "eviction AcmConvReverbSharedInput");
+		Acm::AcmBatchId batch = 0;
+		Check(Acm::AcmBatchStartBuffers(1, 0, nullptr, nullptr, &batch) == 0, "eviction AcmBatchStartBuffers");
+		Check(Acm::AcmBatchWait(1, batch, 0) == 0, "eviction AcmBatchWait");
+		Check(std::fabs(played[0] - 0.5f) < 1e-4f, "eviction impulse response mismatch");
+	}
+	for (float* p: rings) std::free(p);
+	for (float* p: taps_list) std::free(p);
+	std::free(fresh);
+	std::free(out_buf);
+}
+
 } // namespace
 
 int main() {
@@ -138,6 +185,7 @@ int main() {
 	Convolves(256, 6, 6, 30, 1.0f);   // (as long)
 	Convolves(128, 16, 3, 50, 0.25f); // (another block size)
 	Convolves(512, 4, 4, 12, 1.0f);
+	EvictionKeepsConvolutionExact();
 	std::printf("AcmConvReverbTests: ok\n");
 	return 0;
 }
