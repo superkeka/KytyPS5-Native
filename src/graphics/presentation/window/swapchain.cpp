@@ -86,21 +86,41 @@ public:
 
 	Presenter::Frame* Acquire(vk::Extent2D extent, vk::Format format) {
 		m_mutex.Lock();
-		// A synchronized flip may need more frames than the swapchain has images.
-		// Queue capacity bounds growth; waiting here can prevent its master from recording.
-		if (m_free.empty()) {
+		// Prefer the oldest compatible free frame (smallest present_tick) so GuestGpu reuses a
+		// frame whose presentation already completed rather than stalling behind PresentThread.
+		auto pick_oldest = [&](bool only_compatible) {
+			auto best = m_free.end();
+			for (auto it = m_free.begin(); it != m_free.end(); ++it) {
+				const auto* f = *it;
+				if (only_compatible &&
+				    (f->image.extent.width != extent.width ||
+				     f->image.extent.height != extent.height || f->image.format != format)) {
+					continue;
+				}
+				if (best == m_free.end() || f->present_tick < (*best)->present_tick) {
+					best = it;
+				}
+			}
+			return best;
+		};
+		auto chosen = pick_oldest(true);
+		if (chosen == m_free.end()) {
+			chosen = pick_oldest(false);
+		}
+		// If every free frame's presentation is still in flight on the GPU, allocate another frame
+		// (up to a small cap of 5) instead of blocking GuestGpu for 16-50 ms on m_scheduler.Wait.
+		if (chosen != m_free.end() && !m_scheduler.IsFree((*chosen)->present_tick) &&
+		    m_frames.size() < 5) {
+			chosen = m_free.end();
+		}
+		if (chosen == m_free.end()) {
 			auto frame = std::make_unique<Presenter::Frame>();
 			m_free.push_back(frame.get());
 			m_frames.push_back(std::move(frame));
+			chosen = std::prev(m_free.end());
 		}
-		const auto compatible = std::ranges::find_if(m_free, [&](const auto* frame) {
-			return frame->image.extent.width == extent.width &&
-			       frame->image.extent.height == extent.height && frame->image.format == format;
-		});
-		auto*      frame      = compatible == m_free.end() ? m_free.back() : *compatible;
-		if (compatible != m_free.end()) {
-			*compatible = m_free.back();
-		}
+		auto* frame = *chosen;
+		*chosen     = m_free.back();
 		m_free.pop_back();
 		frame->busy = true;
 		m_mutex.Unlock();
