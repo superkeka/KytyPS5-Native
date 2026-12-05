@@ -205,6 +205,17 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 		if (log_missing) {
 			LOGF("\tAPR resolve missing path: %s -> %s\n", guest_path, Common::PathToString(info.host_path).c_str());
 		}
+		// KYTY_LOG_OPEN=1: APR reads never go through open(), so list their first resolve too.
+		if (info.result == OK) {
+			LibKernel::FileSystem::LogOpen("apr", guest_path, "-> id %u, %" PRIu64 " bytes%s",
+			                               info.file_id, info.file_size,
+			                               info.is_dir ? " (dir)" : "");
+		} else if (info.host_path.empty()) {
+			LibKernel::FileSystem::LogOpen("apr", guest_path, "-> ENOENT (no mount point)");
+		} else {
+			LibKernel::FileSystem::LogOpen("apr", guest_path, "-> ENOENT (missing on host: %s)",
+			                               Common::PathToString(info.host_path).c_str());
+		}
 	}
 
 	if (info.result != OK) {
