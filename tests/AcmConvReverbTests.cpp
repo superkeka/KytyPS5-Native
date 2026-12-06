@@ -59,8 +59,9 @@ float* Blocks(size_t samples) {
 }
 
 // `filter_blocks` blocks of impulse response over a ring of `ring_blocks`, `steps` blocks of input; a job is recorded
-// and its batch started for each. The output must be the convolution, block for block, times the gain.
-void Convolves(uint32_t block, uint32_t ring_blocks, uint32_t filter_blocks, uint32_t steps, float gain) {
+// and its batch started for each. The output must be the convolution, block for block, times the gain. `reuse`: the
+// title clears its descriptors' pointers once a job is recorded, before the batch starts, and sets them again after it.
+void Convolves(uint32_t block, uint32_t ring_blocks, uint32_t filter_blocks, uint32_t steps, float gain, bool reuse = false) {
 	std::mt19937                          rng(block * 31u + filter_blocks);
 	std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
 	std::vector<float>                    h(static_cast<size_t>(filter_blocks) * block), x(static_cast<size_t>(steps) * block);
@@ -103,10 +104,22 @@ void Convolves(uint32_t block, uint32_t ring_blocks, uint32_t filter_blocks, uin
 	for (uint32_t n = 0; n < steps; n++) {
 		std::memcpy(fresh, x.data() + static_cast<size_t>(n) * block, block * sizeof(float));
 		Check(Acm::AcmConvReverbSharedInput(nullptr, 1, &input, 1, filters, &gain, outputs) == 0, "AcmConvReverbSharedInput");
+		if (reuse) {
+			history.samples    = nullptr;
+			tap_buffer.samples = nullptr;
+			played_p           = nullptr;
+			fresh_p            = nullptr;
+		}
 		// Nothing is computed before the batch starts: a title may still prepare its buffers.
 		Acm::AcmBatchId batch = 0;
 		Check(Acm::AcmBatchStartBuffers(1, 0, nullptr, nullptr, &batch) == 0, "AcmBatchStartBuffers");
 		Check(Acm::AcmBatchWait(1, batch, 0) == 0, "AcmBatchWait");
+		if (reuse) {
+			history.samples    = ring;
+			tap_buffer.samples = taps;
+			played_p           = played;
+			fresh_p            = fresh;
+		}
 		for (uint32_t i = 0; i < block; i++) {
 			const size_t t      = static_cast<size_t>(n) * block + i;
 			double       expect = 0.0;
@@ -185,6 +198,7 @@ int main() {
 	Convolves(256, 6, 6, 30, 1.0f);   // (as long)
 	Convolves(128, 16, 3, 50, 0.25f); // (another block size)
 	Convolves(512, 4, 4, 12, 1.0f);
+	Convolves(256, 8, 5, 40, 0.5f, true); // (the descriptors cleared between the job and its batch)
 	EvictionKeepsConvolutionExact();
 	std::printf("AcmConvReverbTests: ok\n");
 	return 0;
