@@ -3486,6 +3486,8 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 	const bool     span_timed = m_time_pairs != 0;
 	const uint64_t span_pair  = m_time_span_va + 16ull * (m_time_spans % (m_time_pairs != 0 ? m_time_pairs : 1u));
 	const uint64_t span_waits = m_time_waits; // GpuSpanInfo: this buffer's timed waits start here
+	uint32_t       wait_mark_draws = 0, wait_mark_dispatches = 0; // GpuWaitInfo: at this buffer's previous timed wait
+	GpuWaitInfo    wait_cs; // and the buffer's last dispatch
 	if (span_timed) {
 		EmitClockCopy(body, span_pair, m_compute_ring);
 	}
@@ -5323,7 +5325,30 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			}
 			if (timed) {
 				EmitClockCopy(body, wait_pair + 8, m_compute_ring);
-				m_time_wait_info[m_time_waits % m_time_pairs] = {addr, ref, stats.draws, met};
+				GpuWaitInfo info {addr, ref, stats.draws, met};
+				info.draws_since      = stats.draws - wait_mark_draws;
+				info.dispatches_since = stats.dispatches - wait_mark_dispatches;
+				wait_mark_draws       = stats.draws;
+				wait_mark_dispatches  = stats.dispatches;
+				const uint32_t attrib2 = reg(cx, kCbColor0Attrib2);
+				const uint32_t size_xy = reg(cx, kDbDepthSizeXy);
+				info.cb_w      = ((attrib2 >> 14u) & 0x3fffu) + 1u;
+				info.cb_h      = (attrib2 & 0x3fffu) + 1u;
+				info.cb_format = (reg(cx, kCbColor0Info) >> 2u) & 0x1fu;
+				info.cb_mask   = reg(cx, kCbTargetMask);
+				info.db_w      = (size_xy & 0x3fffu) + 1u;
+				info.db_h      = ((size_xy >> 16u) & 0x3fffu) + 1u;
+				info.z_format  = reg(cx, kDbZInfo) & 3u;
+				info.cs        = wait_cs.cs;
+				std::memcpy(info.cs_threads, wait_cs.cs_threads, sizeof(info.cs_threads));
+				std::memcpy(info.cs_groups, wait_cs.cs_groups, sizeof(info.cs_groups));
+				std::memcpy(info.cs_se, wait_cs.cs_se, sizeof(info.cs_se));
+				info.cs_limits    = wait_cs.cs_limits;
+				info.cs_rsrc1     = wait_cs.cs_rsrc1;
+				info.cs_rsrc2     = wait_cs.cs_rsrc2;
+				info.cs_initiator = wait_cs.cs_initiator;
+				info.cs_indirect  = wait_cs.cs_indirect;
+				m_time_wait_info[m_time_waits % m_time_pairs] = info;
 			}
 			if (wrap) {
 				wait_on(!pfp && !gfx_guards); // an ME wait's guard has PFP_SYNC_ME before it
@@ -7056,6 +7081,28 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 						body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
 					}
 				}
+				if (span_timed && !m_compute_ring) {
+					wait_cs.cs = (static_cast<uint64_t>(reg(sh, 0x20Cu)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x20Du) & 0xffu) << 40u);
+					for (uint32_t i = 0; i < 3; i++) {
+						wait_cs.cs_threads[i] = reg(sh, 0x207u + i);
+						wait_cs.cs_groups[i]  = 0;
+					}
+					wait_cs.cs_limits = reg(sh, 0x215u);
+					wait_cs.cs_se[0]  = reg(sh, 0x216u);
+					wait_cs.cs_se[1]  = reg(sh, 0x217u);
+					wait_cs.cs_se[2]  = reg(sh, 0x219u);
+					wait_cs.cs_se[3]  = reg(sh, 0x21au);
+					wait_cs.cs_rsrc1  = reg(sh, 0x212u);
+					wait_cs.cs_rsrc2  = reg(sh, 0x213u);
+					wait_cs.cs_indirect  = true;
+					wait_cs.cs_initiator = m_compute_queue && body_count >= 3 ? bptr[2] : body_count >= 2 ? bptr[1] : 0u;
+					const uint64_t args  = m_compute_queue && body_count >= 2
+					                           ? (static_cast<uint64_t>(bptr[0]) | (static_cast<uint64_t>(bptr[1] & 0xffffu) << 32u))
+					                           : args_base(true) + (body_count >= 1 ? bptr[0] : 0u);
+					if (read_safe(args, wait_cs.cs_groups, 3) != 3) {
+						wait_cs.cs_groups[0] = wait_cs.cs_groups[1] = wait_cs.cs_groups[2] = 0;
+					}
+				}
 				stats.dispatches++;
 				collect_refs();
 				break;
@@ -7087,6 +7134,25 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 					body[body.size() - size] |= 2u;
 				} else {
 					pass_on(dw, size, body_before, segs_before, in_place);
+				}
+				if (span_timed && !m_compute_ring) {
+					wait_cs.cs = (static_cast<uint64_t>(reg(sh, 0x20Cu)) << 8u) | (static_cast<uint64_t>(reg(sh, 0x20Du) & 0xffu) << 40u);
+					for (uint32_t i = 0; i < 3; i++) {
+						wait_cs.cs_threads[i] = reg(sh, 0x207u + i);
+						wait_cs.cs_groups[i]  = 0;
+					}
+					wait_cs.cs_limits = reg(sh, 0x215u);
+					wait_cs.cs_se[0]  = reg(sh, 0x216u);
+					wait_cs.cs_se[1]  = reg(sh, 0x217u);
+					wait_cs.cs_se[2]  = reg(sh, 0x219u);
+					wait_cs.cs_se[3]  = reg(sh, 0x21au);
+					wait_cs.cs_rsrc1  = reg(sh, 0x212u);
+					wait_cs.cs_rsrc2  = reg(sh, 0x213u);
+					wait_cs.cs_indirect  = false;
+					wait_cs.cs_initiator = body_count >= 4 ? bptr[3] : 0u;
+					for (uint32_t i = 0; i < 3 && i < body_count; i++) {
+						wait_cs.cs_groups[i] = bptr[i];
+					}
 				}
 				stats.dispatches++;
 				collect_refs();

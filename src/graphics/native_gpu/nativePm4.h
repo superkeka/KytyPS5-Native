@@ -1179,6 +1179,15 @@ public:
 		uint64_t ref   = 0;
 		uint32_t draws = 0;
 		bool     met   = false;
+		// The pass the wait closes: draws and dispatches since the DCB's previous timed wait, and the targets bound.
+		uint32_t draws_since = 0, dispatches_since = 0;
+		uint32_t cb_w = 0, cb_h = 0, cb_format = 0, cb_mask = 0;
+		uint32_t db_w = 0, db_h = 0, z_format = 0;
+		// The last dispatch before the wait: its shader, threads a group, groups (0: not read), and the compute state.
+		uint64_t cs = 0;
+		uint32_t cs_threads[3] = {}, cs_groups[3] = {};
+		uint32_t cs_limits = 0, cs_se[4] = {}, cs_rsrc1 = 0, cs_rsrc2 = 0, cs_initiator = 0;
+		bool     cs_indirect = false;
 	};
 	[[nodiscard]] const GpuWaitInfo& GpuWait(uint64_t i) const { return m_time_wait_info[i % m_time_pairs]; }
 	// The timed GPU waits inside the `i`th timed buffer: wait pairs [waits_from, waits_to).

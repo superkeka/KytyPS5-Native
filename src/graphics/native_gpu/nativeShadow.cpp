@@ -2725,6 +2725,20 @@ public:
 			uint64_t n = 0, met = 0;
 		};
 		static std::map<std::string, WaitAgg> by_writer;
+		// The gfx ring's waits by the pass each closes (the targets bound at the wait, what the DCB did since its
+		// previous wait), printed with the writers.
+		struct PassAgg {
+			double   ms = 0, max_ms = 0, long_ms = 0;
+			uint64_t n = 0, long_n = 0, draws = 0, dispatches = 0;
+		};
+		static std::map<std::string, PassAgg> by_pass;
+		// And the waits that only dispatches came before, by the last one's shader and compute state.
+		struct CsAgg {
+			double   ms = 0, max_ms = 0, long_ms = 0, threads = 0;
+			uint64_t n = 0, long_n = 0, dispatches = 0, sized = 0;
+			uint32_t groups[3] = {};
+		};
+		static std::map<std::string, CsAgg> by_cs;
 		static std::map<std::string, WaitAgg> acb_by_writer; // the ACBs' GPU waits, by who writes the label
 		using Iv = std::pair<uint64_t, uint64_t>;          // GPU clocks, begin and end
 		// The gfx ring's waits split: the title's wait itself, and Kyty's packets behind it (exit guard, PFP_SYNC_ME, the
@@ -2816,6 +2830,42 @@ public:
 						agg.lag_ms += lag;
 						agg.n++;
 						agg.met += info.met ? 1 : 0;
+						char pass[160];
+						const bool color = info.cb_mask != 0 && info.cb_format != 0;
+						std::snprintf(pass, sizeof(pass), "%s %ux%u fmt %u mask 0x%x, depth %s %ux%u, %s",
+						              color ? "color" : "no color", color ? info.cb_w : 0u, color ? info.cb_h : 0u,
+						              color ? info.cb_format : 0u, info.cb_mask, info.z_format != 0 ? "yes" : "no",
+						              info.z_format != 0 ? info.db_w : 0u, info.z_format != 0 ? info.db_h : 0u,
+						              info.draws_since != 0 ? "draws" : info.dispatches_since != 0 ? "dispatches only" : "nothing since the last wait");
+						PassAgg& pa = by_pass[pass];
+						pa.ms += one;
+						pa.max_ms = std::max(pa.max_ms, one);
+						pa.n++;
+						pa.long_n += one >= 0.1 ? 1 : 0;
+						pa.long_ms += one >= 0.1 ? one : 0;
+						pa.draws += info.draws_since;
+						pa.dispatches += info.dispatches_since;
+						if (info.draws_since == 0 && info.dispatches_since != 0) {
+							char cs[220];
+							std::snprintf(cs, sizeof(cs),
+							              "0x%llx %s, a group %ux%ux%u, limits 0x%x, CUs 0x%x 0x%x 0x%x 0x%x, rsrc 0x%x 0x%x, initiator 0x%x",
+							              static_cast<unsigned long long>(info.cs), info.cs_indirect ? "indirect" : "direct",
+							              info.cs_threads[0], info.cs_threads[1], info.cs_threads[2], info.cs_limits, info.cs_se[0],
+							              info.cs_se[1], info.cs_se[2], info.cs_se[3], info.cs_rsrc1, info.cs_rsrc2, info.cs_initiator);
+							CsAgg& ca = by_cs[cs];
+							ca.ms += one;
+							ca.max_ms = std::max(ca.max_ms, one);
+							ca.n++;
+							ca.long_n += one >= 0.1 ? 1 : 0;
+							ca.long_ms += one >= 0.1 ? one : 0;
+							ca.dispatches += info.dispatches_since;
+							if (info.cs_groups[0] != 0) {
+								ca.sized++;
+								ca.threads += static_cast<double>(info.cs_groups[0]) * info.cs_groups[1] * info.cs_groups[2] *
+								              (info.cs_threads[0] & 0xffffu) * (info.cs_threads[1] & 0xffffu) * (info.cs_threads[2] & 0xffffu);
+								std::memcpy(ca.groups, info.cs_groups, sizeof(ca.groups));
+							}
+						}
 					}
 				}
 				p[0] = 0;
@@ -2974,6 +3024,31 @@ public:
 				             100.0 * static_cast<double>(agg.met) / static_cast<double>(agg.n));
 			}
 			by_writer.clear();
+			std::vector<std::pair<std::string, PassAgg>> passes(by_pass.begin(), by_pass.end());
+			std::sort(passes.begin(), passes.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+			for (size_t i = 0; i < passes.size() && i < 40; i++) {
+				const auto& [key, agg] = passes[i];
+				std::fprintf(stderr,
+				             "native trace:   pass %s: %.2f ms a flip, %.1f waits a flip (%.1f of 100+ us: %.2f ms), max %.2f ms, "
+				             "%.1f draws and %.1f dispatches a wait\n",
+				             key.c_str(), agg.ms / 600.0, static_cast<double>(agg.n) / 600.0, static_cast<double>(agg.long_n) / 600.0,
+				             agg.long_ms / 600.0, agg.max_ms, static_cast<double>(agg.draws) / static_cast<double>(agg.n),
+				             static_cast<double>(agg.dispatches) / static_cast<double>(agg.n));
+			}
+			by_pass.clear();
+			std::vector<std::pair<std::string, CsAgg>> shaders(by_cs.begin(), by_cs.end());
+			std::sort(shaders.begin(), shaders.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+			for (size_t i = 0; i < shaders.size() && i < 48; i++) {
+				const auto& [key, agg] = shaders[i];
+				std::fprintf(stderr,
+				             "native trace:   compute %s: %.2f ms a flip, %.1f waits a flip (%.1f of 100+ us: %.2f ms), max %.2f ms, "
+				             "%.1f dispatches a wait, %.0f threads a sized wait (%.0f%% sized), last groups %ux%ux%u\n",
+				             key.c_str(), agg.ms / 600.0, static_cast<double>(agg.n) / 600.0, static_cast<double>(agg.long_n) / 600.0,
+				             agg.long_ms / 600.0, agg.max_ms, static_cast<double>(agg.dispatches) / static_cast<double>(agg.n),
+				             agg.sized != 0 ? agg.threads / static_cast<double>(agg.sized) : 0.0,
+				             100.0 * static_cast<double>(agg.sized) / static_cast<double>(agg.n), agg.groups[0], agg.groups[1], agg.groups[2]);
+			}
+			by_cs.clear();
 		}
 		if (m_trace_gpu && flip % 600 == 599 && acb_flips != 0) {
 			const double n = static_cast<double>(acb_flips);
