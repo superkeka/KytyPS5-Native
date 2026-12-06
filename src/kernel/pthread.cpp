@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -1326,7 +1327,8 @@ static int GuestLayoutMode() {
 static GuestRtState g_guest_rt;
 
 // Kyty's threads named in KYTY_GUEST_CPU_THREADS (Common::Thread::GuestCpuThreadNames: the audio devices by default)
-// run on the guest CPUs instead: on the console that work is done by its own hardware, not on the CPUs it keeps.
+// run on the guest CPUs instead (GuestRtDeviceMask): on the console that work is done by its own hardware, not on the
+// CPUs it keeps.
 static bool OnGuestCpus(uint64_t tid) {
 	static const std::vector<std::string> names = [] {
 		std::vector<std::string> v;
@@ -1361,20 +1363,40 @@ static bool OnGuestCpus(uint64_t tid) {
 	return std::find(names.begin(), names.end(), comm) != names.end();
 }
 
+// The guest CPUs left to the audio devices: all but those the title gives a single thread of its own. On the console
+// that work runs in its audio hardware, so such a thread has its CPU to itself (a title's main thread on CPU 12 for one);
+// here a device's real-time wakeups would take the time it cannot get on any other CPU. A device that runs real time
+// stays on the CPU it last ran on as long as only normal threads run there, so it is kept off rather than balanced off.
+// When that leaves fewer than 4 CPUs (a title pinning a worker to each), the devices keep all the guest CPUs.
+static uint64_t GuestRtDeviceMask() {
+	uint64_t owned = 0;
+	if (g_guest_rt.title_masks) {
+		for (auto* thread: g_guest_rt.threads) {
+			const uint64_t mask = thread->attr->affinity & g_guest_rt.guest_mask;
+			if (std::popcount(mask) == 1) {
+				owned |= mask;
+			}
+		}
+	}
+	const uint64_t devices = g_guest_rt.guest_mask & ~owned;
+	return std::popcount(devices) >= 4 ? devices : g_guest_rt.guest_mask;
+}
+
 static void GuestRtKeepHostThreadsOff() {
 	sched_setaffinity(0, sizeof(g_guest_rt.host_cpus), &g_guest_rt.host_cpus);
 	pthread_setname_np(pthread_self(), "kyty-rt-host");
-	cpu_set_t guest_cpus;
-	CPU_ZERO(&guest_cpus);
-	for (int cpu = 0; cpu < 64; cpu++) {
-		if ((g_guest_rt.guest_mask >> cpu) & 1u) {
-			CPU_SET(cpu, &guest_cpus);
-		}
-	}
 	for (;;) {
 		{
 			// Held over the scan: a thread is either seen as a guest's here or sets its own mask after it.
 			std::lock_guard lock(g_guest_rt.m);
+			const uint64_t device_mask = GuestRtDeviceMask();
+			cpu_set_t      guest_cpus;
+			CPU_ZERO(&guest_cpus);
+			for (int cpu = 0; cpu < 64; cpu++) {
+				if ((device_mask >> cpu) & 1u) {
+					CPU_SET(cpu, &guest_cpus);
+				}
+			}
 			if (DIR* dir = opendir("/proc/self/task"); dir != nullptr) {
 				while (const auto* entry = readdir(dir)) {
 					const auto tid = static_cast<uint64_t>(std::strtoull(entry->d_name, nullptr, 10));
