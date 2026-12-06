@@ -24,7 +24,10 @@ namespace Libs::LibKernel::SyncOnAddress {
 
 namespace {
 
-constexpr uint32_t SIGNAL_POLL_MICROS = 10000;
+// Between looks for a pending guest signal (Common::GuestWaitSliceMicros).
+static uint32_t SignalPollMicros() {
+	return Common::GuestWaitSliceMicros();
+}
 
 using Clock = std::chrono::steady_clock;
 
@@ -56,7 +59,7 @@ struct WaitDeadline {
 
 [[nodiscard]] uint32_t GetWaitSliceMicros(const WaitDeadline& deadline, bool first_wait) {
 	if (!deadline.finite) {
-		return SIGNAL_POLL_MICROS;
+		return SignalPollMicros();
 	}
 
 	const auto now = Clock::now();
@@ -66,7 +69,7 @@ struct WaitDeadline {
 
 	const auto remaining =
 	    std::chrono::ceil<std::chrono::microseconds>(deadline.end - now).count();
-	return static_cast<uint32_t>(std::min<int64_t>(remaining, SIGNAL_POLL_MICROS));
+	return static_cast<uint32_t>(std::min<int64_t>(remaining, SignalPollMicros()));
 }
 
 void PollSignals(signal_poll_func_t signal_poll) {

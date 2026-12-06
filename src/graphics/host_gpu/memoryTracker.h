@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/regionManager.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -96,6 +97,16 @@ public:
 
 private:
 	static constexpr size_t REGION_COUNT = TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE;
+	static constexpr size_t L2_SHIFT     = 10;
+	static constexpr size_t L2_SIZE      = size_t {1} << L2_SHIFT;
+	static constexpr size_t L1_SIZE      = (REGION_COUNT + L2_SIZE - 1) / L2_SIZE;
+	static_assert(L1_SIZE * L2_SIZE >= REGION_COUNT);
+	using L2Table = std::array<std::atomic<RegionManager*>, L2_SIZE>;
+
+	RegionManager* FindRegion(uint64_t index) const noexcept {
+		const auto* l2 = m_regions_l1[index >> L2_SHIFT].load(std::memory_order_acquire);
+		return l2 != nullptr ? (*l2)[index & (L2_SIZE - 1)].load(std::memory_order_acquire) : nullptr;
+	}
 
 	template <bool create, typename Func>
 	bool Iterate(uint64_t vaddr, uint64_t size, Func&& func) {
@@ -107,7 +118,7 @@ private:
 		uint64_t       offset       = vaddr % TRACKER_REGION_SIZE;
 		while (remaining != 0) {
 			const auto bytes   = std::min(TRACKER_REGION_SIZE - offset, remaining);
-			auto*      manager = m_regions[index].load(std::memory_order_acquire);
+			auto*      manager = FindRegion(index);
 			if (manager == nullptr && create) {
 				manager = GetOrCreateRegion(index);
 			}
@@ -130,7 +141,8 @@ private:
 	static void    ValidateRange(uint64_t vaddr, uint64_t size);
 	RegionManager* GetOrCreateRegion(uint64_t index);
 
-	std::unique_ptr<std::atomic<RegionManager*>[]> m_regions;
+	std::unique_ptr<std::atomic<L2Table*>[]>       m_regions_l1;
+	std::vector<std::unique_ptr<L2Table>>          m_l2_storage;
 	std::vector<std::unique_ptr<RegionManager>>    m_region_storage;
 	std::mutex                                     m_region_mutex;
 	PageManager&                                   m_page_manager;

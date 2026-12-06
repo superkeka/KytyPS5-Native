@@ -13,8 +13,9 @@
 namespace Libs::Graphics::NativeGpu {
 
 // Native mode is the default on the PS5's APU: the BC-250 (PCI 1002:13fe) and a PS5 running Linux
-// (1002:13da). It sets KYTY_NATIVE_GPU_GEM and KYTY_NATIVE_GPU_PRIMARY unless they are set already;
-// KYTY_NATIVE_GPU=0 keeps Kyty's Vulkan path. Runs first in main, before guest memory is set up.
+// (1002:13da or 1002:13fc). It sets KYTY_NATIVE_GPU_GEM and KYTY_NATIVE_GPU_PRIMARY unless they are
+// set already; KYTY_NATIVE_GPU=0 keeps Kyty's Vulkan path. Runs first in main, before guest memory is
+// set up.
 namespace {
 
 #if defined(__linux__)
@@ -63,14 +64,16 @@ bool PrintSystem(const std::string& device_dir) {
 } // namespace
 
 // Native mode is the default on the PS5's APU: the BC-250 (PCI 1002:13fe) and a PS5 running Linux
-// (1002:13da). It sets KYTY_NATIVE_GPU_GEM and KYTY_NATIVE_GPU_PRIMARY unless they are set already;
-// KYTY_NATIVE_GPU=0 keeps Kyty's Vulkan path. Runs first in main, before guest memory is set up.
+// (1002:13da or 1002:13fc). It sets KYTY_NATIVE_GPU_GEM and KYTY_NATIVE_GPU_PRIMARY unless they are
+// set already; KYTY_NATIVE_GPU=0 keeps Kyty's Vulkan path. Runs first in main, before guest memory is
+// set up.
 void ApplyNativeDefaults() {
 #if defined(__linux__)
 	for (int card = 0; card < 16; card++) {
 		const std::string dir    = "/sys/class/drm/card" + std::to_string(card) + "/device/";
 		const unsigned    device = std::strtoul(ReadLine(dir + "device").c_str(), nullptr, 16);
-		if (std::strtoul(ReadLine(dir + "vendor").c_str(), nullptr, 16) != 0x1002u || (device != 0x13feu && device != 0x13dau)) {
+		if (std::strtoul(ReadLine(dir + "vendor").c_str(), nullptr, 16) != 0x1002u ||
+		    (device != 0x13feu && device != 0x13dau && device != 0x13fcu)) {
 			continue;
 		}
 		if (!PrintSystem(dir)) {

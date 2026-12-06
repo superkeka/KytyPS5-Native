@@ -1,4 +1,5 @@
 #include "graphics/native_gpu/gemBacking.h"
+#include "graphics/native_gpu/nativeKfd.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +26,7 @@ int main() {
 #include <unistd.h>
 
 using Libs::Graphics::NativeGpu::GemBacking;
+using Libs::Graphics::NativeGpu::KfdQueue;
 
 namespace {
 
@@ -181,6 +183,18 @@ void RunStore(int fd, uint32_t ctx, const Buffer& ib, const Buffer& code, uint64
 } // namespace
 
 int main() {
+	// The CUs of a KFD queue's save area, from the topology's cwsr_size (no device needed): the stock amdgpu sizes it
+	// for the 24 CUs it counted at init (the BC-250's own numbers), a patched one for 36, 38 or 40, whose control
+	// stacks are all 16 KiB.
+	{
+		auto cwsr_for = [](uint32_t cus, uint32_t ctl) { return cus * 0x55000u + ctl; };
+		Check(KfdQueue::SaveAreaCus(24, 40, 8368128, 12288) == 24, "stock amdgpu: the save area is for the 24 counted CUs");
+		Check(KfdQueue::SaveAreaCus(36, 40, cwsr_for(36, 0x4000), 0x4000) == 36, "a 36-CU board: not 40 from the control stack");
+		Check(KfdQueue::SaveAreaCus(38, 40, cwsr_for(38, 0x4000), 0x4000) == 38, "a 38-CU board: not 40 from the control stack");
+		Check(KfdQueue::SaveAreaCus(24, 40, cwsr_for(40, 0x4000), 0x4000) == 40, "a patched amdgpu sizing for every CU: 40");
+		Check(KfdQueue::SaveAreaCus(24, 40, 12345678, 12288) == 24, "no formula match: the control stack decides");
+	}
+
 	const char* device = "/dev/dri/renderD128";
 	int         probe  = ::open(device, O_RDWR | O_CLOEXEC);
 	if (probe < 0) {
@@ -217,6 +231,21 @@ int main() {
 		}
 	}
 
+	// Case 1b: a view replaced in part. View A [a, a + 0x30000) of backing 0x100000, then view B over its middle
+	// [a + 0x10000, a + 0x20000) of backing 0x200000: A's outer parts stay as two views. Case 2's promotion of block 0
+	// must move all three onto the buffer (checked there).
+	auto* split = static_cast<uint32_t*>(ReserveGuest(0x30000));
+	{
+		const uint64_t a = reinterpret_cast<uint64_t>(split);
+		Check(gem->MapView(a, 0x30000, 0x100000, PROT_READ | PROT_WRITE), "MapView of view A failed");
+		Check(gem->MapView(a + 0x10000, 0x10000, 0x200000, PROT_READ | PROT_WRITE), "MapView of view B failed");
+		split[0]           = 0x11110000u; // A's first part, backing 0x100000
+		split[0x10000 / 4] = 0x22220000u; // B, backing 0x200000
+		split[0x20000 / 4] = 0x33330000u; // A's last part, backing 0x120000
+		Check(reinterpret_cast<const uint32_t*>(alias + 0x120000)[0] == 0x33330000u, "A's last part must keep its backing");
+		Check(reinterpret_cast<const uint32_t*>(alias + 0x200000)[0] == 0x22220000u, "B must map its own backing");
+	}
+
 	// Case 2: a view straddling the block 0 / block 1 boundary. Writes through it make both blocks
 	// touched; PromoteTouched must then move them (and the case 1 range in block 0) into two GEM
 	// buffers without losing data, with view and alias still coherent. Lookup resolves across the seam.
@@ -247,6 +276,16 @@ int main() {
 		// Alias write must be visible through the view: same GEM pages, two mappings.
 		reinterpret_cast<uint32_t*>(alias + off)[0] = 0xdeadbeefu;
 		Check(view[0] == 0xdeadbeefu, "view did not see alias write");
+
+		// Case 1b after the promotion: every part of the split views kept its data and maps the buffer.
+		Check(split[0] == 0x11110000u && split[0x10000 / 4] == 0x22220000u && split[0x20000 / 4] == 0x33330000u,
+		      "promotion lost data of the split views");
+		reinterpret_cast<uint32_t*>(alias + 0x100004)[0] = 0x44440001u;
+		reinterpret_cast<uint32_t*>(alias + 0x200004)[0] = 0x44440002u;
+		reinterpret_cast<uint32_t*>(alias + 0x120004)[0] = 0x44440003u;
+		Check(split[1] == 0x44440001u, "A's first part does not map the buffer after promotion");
+		Check(split[0x10000 / 4 + 1] == 0x44440002u, "B does not map the buffer after promotion");
+		Check(split[0x20000 / 4 + 1] == 0x44440003u, "A's last part does not map the buffer after promotion");
 
 		uint32_t low_handle  = 0;
 		uint32_t high_handle = 0;

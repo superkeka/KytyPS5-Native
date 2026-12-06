@@ -210,10 +210,10 @@ def _read(path):
 
 
 def _ps5_apu():
-    """The PS5's APU (BC-250 1002:13fe, PS5 1002:13da): the native backend, its kernel settings and the
-    root helper. Elsewhere Kyty runs on its Vulkan path and needs none of them."""
+    """The PS5's APU (BC-250 1002:13fe, PS5 1002:13da or 1002:13fc): the native backend, its kernel
+    settings and the root helper. Elsewhere Kyty runs on its Vulkan path and needs none of them."""
     for dev in glob.glob("/sys/class/drm/card*/device"):
-        if _read(f"{dev}/vendor") == "0x1002" and _read(f"{dev}/device") in ("0x13fe", "0x13da"):
+        if _read(f"{dev}/vendor") == "0x1002" and _read(f"{dev}/device") in ("0x13fe", "0x13da", "0x13fc"):
             return True
     return False
 

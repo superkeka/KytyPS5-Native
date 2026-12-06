@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/deviceThread.h"
 #include "common/common.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
@@ -758,6 +759,7 @@ static void AjmWorkerMain() {
 #endif
 	// Chains come in bursts; at a low P-state a worker would decode up to twice as slowly.
 	Common::Thread::RunAtTopClock("KYTY_UCLAMP");
+	Common::Thread::RunAsDevice("KYTY_AUDIO_RT");
 	auto& queue = AjmGetQueue();
 	for (;;) {
 		AjmChain chain;

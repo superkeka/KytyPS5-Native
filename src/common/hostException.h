@@ -31,6 +31,10 @@ struct ExceptionInfo {
 	uint64_t            r14                    = 0;
 	uint64_t            r15                    = 0;
 	uint32_t            native_code            = 0;
+	// Hardware exception vector and error code where the platform reports them (Linux: REG_TRAPNO
+	// and REG_ERR; 14 = page fault, 13 = general protection). -1 when unknown.
+	int64_t  trap_number = -1;
+	uint64_t error_code  = 0;
 	// Platform-specific mutable context, valid only for the duration of the handler call.
 	void* native_context = nullptr;
 };

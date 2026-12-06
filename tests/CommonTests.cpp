@@ -259,12 +259,16 @@ TEST(Thread, MutexIsRecursiveAndCondVarTimesOutOrWakes) {
 	mutex.Unlock();
 	EXPECT_FALSE(cond_var.WaitFor(&mutex, 1000));
 
-	static int polls = 0;
-	polls            = 0;
-	Common::CondVar::SetWaitPollCallback([] { polls++; });
-	cond_var.Wait(&mutex);
-	Common::CondVar::SetWaitPollCallback(nullptr);
-	EXPECT_EQ(polls, 1);
+	// With wait slices (Windows, or KYTY_GUEST_WAIT_SLICE_US) a wait returns after one slice to poll for guest
+	// signals; on Linux it sleeps until signalled (guest signals arrive as host signals).
+	if (Common::GuestWaitSliceMicros() < 1000000u) {
+		static int polls = 0;
+		polls            = 0;
+		Common::CondVar::SetWaitPollCallback([] { polls++; });
+		cond_var.Wait(&mutex);
+		Common::CondVar::SetWaitPollCallback(nullptr);
+		EXPECT_EQ(polls, 1);
+	}
 
 	bool        ready = false;
 	std::thread signaller([&] {

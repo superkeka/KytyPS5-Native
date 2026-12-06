@@ -320,6 +320,7 @@ constexpr int VIDEO_OUT_ERROR_INVALID_OPTION                   = -2144796646; /*
 constexpr int VIDEO_OUT_ERROR_PORT_UNSUPPORTED_FUNCTION        = -2144796645; /* 0x8029001B */
 constexpr int VIDEO_OUT_ERROR_UNSUPPORTED_OPERATION            = -2144796644; /* 0x8029001C */
 constexpr int VIDEO_OUT_ERROR_INVALID_CATEGORY                 = -2144796643; /* 0x8029001D */
+constexpr int VIDEO_OUT_ERROR_TIMED_OUT                        = -2144796639; /* 0x80290021 */
 constexpr int VIDEO_OUT_ERROR_FATAL                            = -2144796417; /* 0x802900FF */
 constexpr int VIDEO_OUT_ERROR_UNKNOWN                          = -2144796418; /* 0x802900FE */
 constexpr int VIDEO_OUT_ERROR_ENOMEM                           = -2144792564; /* 0x8029100C */

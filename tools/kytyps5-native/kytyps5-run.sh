@@ -90,8 +90,10 @@ case $vblank_hz in
 [0-9] | [0-9][0-9] | [0-9][0-9][0-9]) [ "$vblank_hz" -ge 30 ] && [ "$vblank_hz" -le 360 ] && VBLANK_ARGS=(--vblank-frequency "$vblank_hz") ;;
 esac
 # Games run on the gamescope Xwayland Steam gives them, the base layer is set on the root one (:0).
+# Kyty reads gamescope's state (VRR, refresh rate) on the root one too.
 export DISPLAY=${DISPLAY:-:1}
-ROOT_DISPLAY=${KYTYPS5_ROOT_DISPLAY:-:0}
+export KYTYPS5_ROOT_DISPLAY=${KYTYPS5_ROOT_DISPLAY:-:0}
+ROOT_DISPLAY=$KYTYPS5_ROOT_DISPLAY
 
 # One game at a time: two Kyty on the native path fight over the same GPU queues. The lock is held
 # for the whole session (the exit video too); a second launch leaves at once, Steam untouched.
@@ -110,8 +112,13 @@ if [ "$KEEP_STEAM" = 0 ] && [ -z "${KYTYPS5_DETACHED:-}" ] && steam_unit_active;
 	systemctl --user reset-failed "$unit" 2>/dev/null
 	# The unit takes the lock itself: let it go here.
 	exec 9>&-
-	exec systemd-run --user --collect --quiet --unit="$unit" -E KYTYPS5_DETACHED=1 -E DISPLAY="$DISPLAY" \
-		-E HOME="$HOME" "$0" "$@"
+	# MemorySwapMax=0: the emulator's own memory (heaps, thread stacks, the guest program) stays in RAM, as a
+	# console never pages them out; swapped, each touch was a 0.1-0.25 ms disk read on a game thread. The page
+	# cache stays reclaimable. KYTYPS5_SWAP=1 lets it swap again.
+	swap=MemorySwapMax=0
+	[ "${KYTYPS5_SWAP:-0}" = 1 ] && swap=MemorySwapMax=infinity
+	exec systemd-run --user --collect --quiet --unit="$unit" -p "$swap" -E KYTYPS5_DETACHED=1 -E DISPLAY="$DISPLAY" \
+		-E KYTYPS5_ROOT_DISPLAY="$KYTYPS5_ROOT_DISPLAY" -E HOME="$HOME" "$0" "$@"
 fi
 
 APPID=${SteamAppId:-${SteamGameId:-0}}
@@ -183,7 +190,7 @@ notice() {
 # amdgpu (bc250_gfx_queues) brings its own queue options; GTT and the scheduler still count.
 for dev in /sys/class/drm/card*/device; do
 	case "$(cat "$dev/vendor" 2>/dev/null):$(cat "$dev/device" 2>/dev/null)" in
-	0x1002:0x13fe | 0x1002:0x13da)
+	0x1002:0x13fe | 0x1002:0x13da | 0x1002:0x13fc)
 		param() { cat "/sys/module/amdgpu/parameters/$1" 2>/dev/null; }
 		off=""
 		# The limit ttm runs with: a command line can hold ttm.pages_limit twice and the last one wins.

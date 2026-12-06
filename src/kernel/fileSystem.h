@@ -56,6 +56,12 @@ void Mount(const std::filesystem::path& folder, const std::string& point, bool r
 void                  Umount(const std::string& folder_or_point);
 // Returns an empty path when the guest path has no mounted filesystem.
 std::filesystem::path GetRealFilename(const std::string& mounted_file_name);
+
+// KYTY_LOG_OPEN=1 (diagnostics): guest path lookups (open, stat, APR resolve) and their failures go
+// to stderr with the time.
+bool LogOpenEnabled();
+void LogOpen(const char* what, const char* guest_path, const char* fmt, ...)
+    KYTY_FORMAT_PRINTF(3, 4);
 // Stats a resolved host path; a directory's size is its packed dirent size.
 int StatHostPath(const std::filesystem::path& real_file_name, FileStat* sb);
 // Returns whether d is an open file, directory or device descriptor.

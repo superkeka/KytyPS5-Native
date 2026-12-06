@@ -193,7 +193,10 @@ private:
 	uint8_t          m_next_touch_id = 1;
 	// The game's last requests, re-sent when their intensity setting changes.
 	std::array<uint8_t, 2> m_vibration {};
-	uint64_t               m_vibration_until = 0;
+	uint64_t               m_vibration_until   = 0;
+	bool                   m_vibration_nonzero = false;
+	std::array<uint8_t, 3> m_last_lightbar {};
+	bool                   m_lightbar_valid    = false;
 	PadTriggerEffectParam  m_trigger_effect {};
 	PadTriggerEffectStateInformation m_trigger_state {};
 	// Setting changes share the output lock; audio only needs an atomic scale snapshot.
@@ -208,6 +211,10 @@ static std::array<std::unique_ptr<GameController>, Config::MAX_PLAYERS> g_specia
 // goes to the file as a line "<process time, us> <player> B <button> <down> | A <axis> <value> | R <x> <y> |
 // T <finger> <down> <x> <y>". KYTY_PAD_REPLAY=<file> feeds such a file back from PadInit on, each event at its
 // process time plus KYTY_PAD_REPLAY_SHIFT_MS, as host input next to the real pads: a run driven as it was recorded.
+// While KYTY_PAD_REPLAY plays, only its events reach the players: a connected pad's own events (an idle stick
+// reports its jitter hundreds of times a second) would overwrite the replayed axes and buttons.
+static std::atomic<bool> g_pad_replay_live {false};
+
 static void PadRecord(int player, const char* format, ...) {
 	static std::mutex  mutex;
 	static std::FILE*  file = [] {
@@ -623,6 +630,8 @@ void GameController::SetDevices(int active_id) {
 	m_next_touch_id = 1;
 	m_vibration          = {};
 	m_vibration_until    = 0;
+	m_vibration_nonzero  = false;
+	m_lightbar_valid     = false;
 	m_trigger_effect     = {};
 	m_trigger_state      = {};
 }
@@ -653,6 +662,9 @@ void GameController::AddState() {
 }
 
 void GameController::Button(int id, uint32_t button, bool down) {
+	if (id != HOST_INPUT_CONTROLLER_ID && g_pad_replay_live) {
+		return;
+	}
 	Common::LockGuard lock(m_mutex);
 
 	// Keyboard events are routed to the configured player's port.
@@ -667,6 +679,9 @@ void GameController::Button(int id, uint32_t button, bool down) {
 }
 
 void GameController::Axis(int id, Controller::Axis axis, int value) {
+	if (id != HOST_INPUT_CONTROLLER_ID && g_pad_replay_live) {
+		return;
+	}
 	Common::LockGuard lock(m_mutex);
 
 	if (m_active_id == id || id == HOST_INPUT_CONTROLLER_ID) {
@@ -701,6 +716,9 @@ void GameController::Axis(int id, Controller::Axis axis, int value) {
 }
 
 void GameController::RightStick(int id, int x, int y) {
+	if (id != HOST_INPUT_CONTROLLER_ID && g_pad_replay_live) {
+		return;
+	}
 	Common::LockGuard lock(m_mutex);
 
 	if (m_active_id == id || id == HOST_INPUT_CONTROLLER_ID) {
@@ -718,6 +736,9 @@ void GameController::RightStick(int id, int x, int y) {
 }
 
 void GameController::TouchPad(int id, int finger, bool down, float x, float y, bool click) {
+	if (id != HOST_INPUT_CONTROLLER_ID && g_pad_replay_live) {
+		return;
+	}
 	if (finger < 0 || finger >= 2) {
 		return;
 	}
@@ -958,8 +979,14 @@ static void StopHostPad(SDL_Gamepad* pad) {
 
 void GameController::SetVibration(uint8_t large_motor, uint8_t small_motor) {
 	Common::LockGuard lock(m_mutex);
-	m_vibration       = {large_motor, small_motor};
-	m_vibration_until = SDL_GetTicks() + RUMBLE_DURATION_MS;
+	if (large_motor == 0 && small_motor == 0 && !m_vibration_nonzero) {
+		m_vibration       = {0, 0};
+		m_vibration_until = 0;
+		return;
+	}
+	m_vibration         = {large_motor, small_motor};
+	m_vibration_until   = (large_motor != 0 || small_motor != 0) ? (SDL_GetTicks() + RUMBLE_DURATION_MS) : 0;
+	m_vibration_nonzero = (large_motor != 0 || small_motor != 0);
 	ApplyVibration();
 }
 
@@ -1004,9 +1031,15 @@ void GameController::SetLightBar(uint8_t r, uint8_t g, uint8_t b) {
 		g = (*color)[1];
 		b = (*color)[2];
 	}
+	const std::array<uint8_t, 3> rgb {r, g, b};
+	if (m_lightbar_valid && m_last_lightbar == rgb) {
+		return;
+	}
 	if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(m_active_id));
 	    pad != nullptr) {
 		SetHostPadLED(pad, r, g, b);
+		m_last_lightbar  = rgb;
+		m_lightbar_valid = true;
 	}
 }
 
@@ -1377,7 +1410,8 @@ static void PadReplayStart() {
 				std::fprintf(stderr, "pad: replay file %s not readable\n", path.c_str());
 				return;
 			}
-			std::fprintf(stderr, "pad: replaying input from %s (shift %lld ms)\n", path.c_str(), static_cast<long long>(shift_us / 1000));
+			std::fprintf(stderr, "pad: replaying input from %s (shift %lld ms); connected pads are ignored until it ends\n", path.c_str(), static_cast<long long>(shift_us / 1000));
+			g_pad_replay_live = true;
 			std::string line;
 			uint32_t    events = 0;
 			while (std::getline(in, line)) {
@@ -1423,6 +1457,7 @@ static void PadReplayStart() {
 				}
 				events++;
 			}
+			g_pad_replay_live = false;
 			std::fprintf(stderr, "pad: replay done, %u events\n", events);
 		}).detach();
 	});

@@ -1,5 +1,6 @@
 #include "graphics/native_gpu/nativePm4.h"
 
+#include <ctime>
 #include <algorithm>
 #include <cstring>
 #include <atomic>
@@ -545,16 +546,16 @@ void EmitTimestampRelease(std::vector<uint32_t>& ib, uint64_t addr, bool compute
 // no cache actions). Both only on a busy GPU: an idle gfx ring stopped on a clock read (probe clock).
 constexpr uint32_t kClockCopyCntl = 9u | (5u << 8u) | (1u << 16u) | (1u << 20u);
 constexpr uint32_t kClockEopCntl  = 0x28u | (5u << 8u);
-void EmitClockCopy(std::vector<uint32_t>& ib, uint64_t addr) {
-	ib.push_back(Pkt3(IT_COPY_DATA, 5, false));
+void EmitClockCopy(std::vector<uint32_t>& ib, uint64_t addr, bool compute) {
+	ib.push_back(Pkt3(IT_COPY_DATA, 5, compute));
 	ib.push_back(kClockCopyCntl);
 	ib.push_back(0u);
 	ib.push_back(0u);
 	ib.push_back(static_cast<uint32_t>(addr));
 	ib.push_back(static_cast<uint32_t>(addr >> 32u));
 }
-void EmitClockEop(std::vector<uint32_t>& ib, uint64_t addr) {
-	ib.push_back(Pkt3(IT_RELEASE_MEM, 7, false));
+void EmitClockEop(std::vector<uint32_t>& ib, uint64_t addr, bool compute) {
+	ib.push_back(Pkt3(IT_RELEASE_MEM, 7, compute));
 	ib.push_back(kClockEopCntl);
 	ib.push_back(kDataTimestampCntl);
 	ib.push_back(static_cast<uint32_t>(addr));
@@ -2005,6 +2006,10 @@ RingWaitRelease PlanRingWait(int cover, bool value_satisfies, bool gpu_write, bo
 	return RingWaitRelease::Hold;
 }
 
+std::atomic<uint64_t> g_flatten_rewind_waits {0}, g_flatten_rewind_us {0}, g_flatten_rewind_max_us {0};
+std::atomic<double>   g_flatten_rewind_seen {0.0};
+static thread_local const uint32_t* t_flatten_stop = nullptr; // SetFlattenStop
+
 namespace {
 // SetFlattenBranchLog / KYTY_NATIVE_GPU_LOG_BRANCHES=1: where LogBranch writes (nullptr: off), and the branches it has
 // written, each once (a title runs the same ones every frame).
@@ -2081,6 +2086,18 @@ static bool WaitRewindValid(const uint32_t* control) {
 	if (valid()) {
 		return true;
 	}
+	struct Count {
+		std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+		~Count() {
+			const auto us = static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+			g_flatten_rewind_waits.fetch_add(1, std::memory_order_relaxed);
+			g_flatten_rewind_us.fetch_add(us, std::memory_order_relaxed);
+			uint64_t m = g_flatten_rewind_max_us.load(std::memory_order_relaxed);
+			while (us > m && !g_flatten_rewind_max_us.compare_exchange_weak(m, us, std::memory_order_relaxed)) {
+			}
+		}
+	} count;
 	static const int64_t limit_us = [] {
 		const char* v = std::getenv("KYTY_NATIVE_GPU_REWIND_WAIT_MS");
 		return (v != nullptr && v[0] != '\0' ? std::strtoll(v, nullptr, 10) : 10000) * 1000;
@@ -2103,6 +2120,11 @@ static bool WaitRewindValid(const uint32_t* control) {
 			return false;
 		}
 		std::this_thread::sleep_for(std::chrono::microseconds(50));
+	}
+	{
+		struct timespec ts {};
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		g_flatten_rewind_seen.store(static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9, std::memory_order_relaxed);
 	}
 	if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
 		std::fprintf(stderr, "native flatten: REWIND at %p became valid after %.3f ms\n", static_cast<const void*>(control - 1),
@@ -2178,6 +2200,16 @@ int FlattenInto(std::span<const uint32_t> in, std::vector<uint32_t>* out, int de
 		return true;
 	};
 	for (size_t dw = 0; dw < in.size();) {
+		if (depth == 0 && hops != 0 && t_flatten_stop != nullptr && &in[dw] == t_flatten_stop) {
+			// RewindStop::deep: the rest is a job of its own.
+			if (!conds.empty()) {
+				return stop("stop inside a COND_EXEC", dw);
+			}
+			if (!flush(dw)) {
+				return stop("too large", dw);
+			}
+			return changed;
+		}
 		const uint32_t header = in[dw];
 		const uint32_t len    = (header >> 30u) == 3u ? PacketSizeDw(header) : 1u;
 		if (dw + len > in.size()) {
@@ -2342,8 +2374,82 @@ static bool StopsAtRewind(std::span<const uint32_t> in, RewindStop* out, int hop
 	return false;
 }
 
+void SetFlattenStop(const uint32_t* at) {
+	t_flatten_stop = at;
+}
+
+// The first REWIND the title has not set valid on the top level of `in` and along its chain, however long the chain is
+// (a frame's DCB chains a few hundred times): a stop in the top buffer as StopsAtRewind gives it, one further down the
+// chain as RewindStop::deep, so what the title has written so far runs while it writes the rest, as the CP runs it.
+// KYTY_NATIVE_GPU_REWIND_HOPS=N: follow N chains at most (64: the old search, each chain hop its own job).
 bool FindRewindStop(std::span<const uint32_t> in, RewindStop* out) {
-	return StopsAtRewind(in, out, 64);
+	static const uint32_t max_hops = [] {
+		const char* v = std::getenv("KYTY_NATIVE_GPU_REWIND_HOPS");
+		return v != nullptr && v[0] != '\0' ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 65536u;
+	}();
+	if (max_hops <= 64) {
+		return StopsAtRewind(in, out, static_cast<int>(max_hops));
+	}
+	constexpr uint32_t        kRewind = 0x59, kIndirect = 0x3f;
+	std::span<const uint32_t> cur     = in;
+	for (uint32_t hop = 0; hop <= max_hops; hop++) {
+		const bool top      = hop == 0;
+		size_t     cond_end = 0;
+		bool       chained  = false;
+		for (size_t dw = 0; dw < cur.size();) {
+			const uint32_t header = cur[dw];
+			const uint32_t len    = (header >> 30u) == 3u ? PacketSizeDw(header) : 1u;
+			if (dw + len > cur.size()) {
+				return false;
+			}
+			const uint32_t op = (header >> 8u) & 0xffu;
+			if ((header >> 30u) == 3u && op == IT_COND_EXEC && len == 5) {
+				cond_end = std::max(cond_end, dw + len + (cur[dw + 4] & 0x3fffu));
+			}
+			if ((header >> 30u) == 3u && op == kRewind && len == 2 && (__atomic_load_n(&cur[dw + 1], __ATOMIC_ACQUIRE) & 0x80000000u) == 0) {
+				if (dw < cond_end) {
+					return false;
+				}
+				*out = top ? RewindStop {static_cast<uint32_t>(dw), nullptr, 0}
+				           : RewindStop {0, nullptr, 0, false, &cur[dw], static_cast<uint32_t>(cur.size() - dw)};
+				return true;
+			}
+			if ((header >> 30u) == 3u && op == kIndirect && len == 4) {
+				const bool     chain  = (cur[dw + 3] & (1u << 20u)) != 0;
+				const auto*    target = reinterpret_cast<const uint32_t*>((static_cast<uint64_t>(cur[dw + 2]) << 32u) | (cur[dw + 1] & ~3u));
+				const uint32_t size   = cur[dw + 3] & 0xfffffu;
+				if (target == nullptr || size == 0) {
+					if (chain) {
+						return false;
+					}
+					dw += len;
+					continue;
+				}
+				if (chain) {
+					if (dw < cond_end) {
+						return false;
+					}
+					cur     = {target, size};
+					chained = true;
+					break;
+				}
+				RewindStop inner;
+				if (StopsAtRewind({target, size}, &inner, 64)) {
+					if (dw < cond_end) {
+						return false;
+					}
+					*out = top ? RewindStop {static_cast<uint32_t>(dw), target, size, true}
+					           : RewindStop {0, nullptr, 0, false, &cur[dw], static_cast<uint32_t>(cur.size() - dw)};
+					return true;
+				}
+			}
+			dw += len;
+		}
+		if (!chained) {
+			return false;
+		}
+	}
+	return false;
 }
 
 namespace {
@@ -3377,10 +3483,11 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 	// SetGpuTimes: the GPU clock when the micro engine starts the buffer (its end at the last segment's
 	// end). A first segment that does nothing is dropped with this clock: that pair stays without its
 	// begin.
-	const bool     span_timed = m_time_pairs != 0 && !m_compute_ring;
+	const bool     span_timed = m_time_pairs != 0;
 	const uint64_t span_pair  = m_time_span_va + 16ull * (m_time_spans % (m_time_pairs != 0 ? m_time_pairs : 1u));
+	const uint64_t span_waits = m_time_waits; // GpuSpanInfo: this buffer's timed waits start here
 	if (span_timed) {
-		EmitClockCopy(body, span_pair);
+		EmitClockCopy(body, span_pair, m_compute_ring);
 	}
 	Pm4TranslateStats stats;
 
@@ -5177,7 +5284,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			if (plan == LabelOracle::Plan::Native) {
 				flush_points();
 			}
-			const bool timed = plan == LabelOracle::Plan::Native && m_time_pairs != 0 && !m_compute_ring;
+			const bool timed = plan == LabelOracle::Plan::Native && m_time_pairs != 0;
 			const uint64_t wait_pair = timed ? m_time_wait_va + 16ull * (m_time_waits % m_time_pairs) : 0u;
 			// The guest's packet as written where the gfx CP runs it (SetWaitsVerbatim), else our form; built aside, so
 			// a form that fails halfway leaves nothing behind and the wrap goes only around a wait that is there.
@@ -5201,20 +5308,31 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 				wait_off();
 			}
 			if (timed) {
-				EmitClockCopy(body, wait_pair);
+				EmitClockCopy(body, wait_pair, m_compute_ring);
 			}
+			// SetGpuTimes' `after_va`: a clock right after the wait itself and one past what Kyty adds behind it (the
+			// exit guard, its PFP_SYNC_ME, the wrap's "on"), to tell the title's wait from ours.
+			const uint64_t after_pair = timed && m_time_after_va != 0 ? m_time_after_va + 16ull * (m_time_waits % m_time_pairs) : 0u;
 			if (emitted) {
 				body.insert(body.end(), wait_pk.begin(), wait_pk.end());
+				if (after_pair != 0) {
+					EmitClockCopy(body, after_pair, m_compute_ring);
+				}
 				segs.back().gpu_waits.push_back(w);
 				guard_after_wait(!pfp);
 			}
 			if (timed) {
-				EmitClockCopy(body, wait_pair + 8);
+				EmitClockCopy(body, wait_pair + 8, m_compute_ring);
 				m_time_wait_info[m_time_waits % m_time_pairs] = {addr, ref, stats.draws, met};
-				m_time_waits++;
 			}
 			if (wrap) {
 				wait_on(!pfp && !gfx_guards); // an ME wait's guard has PFP_SYNC_ME before it
+			}
+			if (timed) {
+				if (after_pair != 0) {
+					EmitClockCopy(body, after_pair + 8, m_compute_ring);
+				}
+				m_time_waits++;
 			}
 			if (plan == LabelOracle::Plan::Native && !emitted) {
 				plan = LabelOracle::Plan::Split;
@@ -6484,12 +6602,16 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 					static std::map<uint64_t, uint8_t>           waiters;
 					const uint8_t                                ring = m_compute_ring ? 2u : 1u;
 					std::lock_guard<std::mutex>                  lock(waiters_mutex);
-					uint8_t&                                     seen = waiters[addr];
-					if ((seen | ring) == 3u && seen != 3u) {
-						std::fprintf(stderr, "native shadow: both rings wait on the MEM_SEMAPHORE counter 0x%llx: one signal may pass both\n",
-						             static_cast<unsigned long long>(addr));
+					auto                                         it = waiters.find(addr);
+					if (it != waiters.end() || waiters.size() < 4096) {
+						uint8_t& seen = it != waiters.end() ? it->second : waiters[addr];
+						if ((seen | ring) == 3u && seen != 3u) {
+							std::fprintf(stderr,
+							             "native shadow: both rings wait on the MEM_SEMAPHORE counter 0x%llx: one signal may pass both\n",
+							             static_cast<unsigned long long>(addr));
+						}
+						seen |= ring;
 					}
-					seen |= ring;
 				}
 				// ENGINE_SEL the PFP on the gfx ring, so nothing behind the wait is fetched before the counter is seen; MEC
 				// has only the micro engine. The poll interval is the translator's own waits'.
@@ -7388,7 +7510,8 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 
 	if (labels) {
 		if (span_timed) {
-			EmitClockEop(body, span_pair + 8);
+			EmitClockEop(body, span_pair + 8, m_compute_ring);
+			m_time_span_info[m_time_spans % m_time_pairs] = {span_waits, m_time_waits};
 			m_time_spans++;
 		}
 		close_segment(true);
