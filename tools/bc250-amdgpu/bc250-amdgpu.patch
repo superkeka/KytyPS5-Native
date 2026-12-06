@@ -382,7 +382,7 @@
 +		ret = -EINVAL;
 +		goto out;
 +	}
-+	slots = page_slots(p->signal_page);
++	slots = p->signal_page;
 +	WRITE_ONCE(slots[BC250_EOP_LOG_HEAD], 0);
 +	WRITE_ONCE(slots[BC250_EOP_LOG_TAIL], 0);
 +	WRITE_ONCE(slots[BC250_EOP_LOG_DROPPED], 0);
@@ -407,7 +407,7 @@
 +		kfd_unref_process(p);
 +		return false;
 +	}
-+	slots = page_slots(p->signal_page);
++	slots = p->signal_page;
 +	head = READ_ONCE(slots[BC250_EOP_LOG_HEAD]);
 +	tail = READ_ONCE(slots[BC250_EOP_LOG_TAIL]);
 +	if (head - tail < BC250_EOP_LOG_SIZE) {
