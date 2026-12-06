@@ -6602,12 +6602,16 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 					static std::map<uint64_t, uint8_t>           waiters;
 					const uint8_t                                ring = m_compute_ring ? 2u : 1u;
 					std::lock_guard<std::mutex>                  lock(waiters_mutex);
-					uint8_t&                                     seen = waiters[addr];
-					if ((seen | ring) == 3u && seen != 3u) {
-						std::fprintf(stderr, "native shadow: both rings wait on the MEM_SEMAPHORE counter 0x%llx: one signal may pass both\n",
-						             static_cast<unsigned long long>(addr));
+					auto                                         it = waiters.find(addr);
+					if (it != waiters.end() || waiters.size() < 4096) {
+						uint8_t& seen = it != waiters.end() ? it->second : waiters[addr];
+						if ((seen | ring) == 3u && seen != 3u) {
+							std::fprintf(stderr,
+							             "native shadow: both rings wait on the MEM_SEMAPHORE counter 0x%llx: one signal may pass both\n",
+							             static_cast<unsigned long long>(addr));
+						}
+						seen |= ring;
 					}
-					seen |= ring;
 				}
 				// ENGINE_SEL the PFP on the gfx ring, so nothing behind the wait is fetched before the counter is seen; MEC
 				// has only the micro engine. The poll interval is the translator's own waits'.

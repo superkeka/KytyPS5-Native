@@ -34,6 +34,10 @@ constexpr uint64_t PAGE_SIZE    = TRACKER_PAGE_SIZE;
 constexpr uint64_t REGION_SIZE  = TRACKER_REGION_SIZE;
 constexpr uint64_t ADDRESS_SIZE = TRACKER_ADDRESS_SIZE;
 constexpr uint64_t REGION_COUNT = ADDRESS_SIZE / REGION_SIZE;
+constexpr size_t   L2_SHIFT     = 10;
+constexpr size_t   L2_SIZE      = size_t {1} << L2_SHIFT;
+constexpr size_t   L1_SIZE      = (REGION_COUNT + L2_SIZE - 1) / L2_SIZE;
+static_assert(L1_SIZE * L2_SIZE >= REGION_COUNT);
 
 constexpr uint64_t REGION_PAGES = REGION_SIZE / PAGE_SIZE;
 
@@ -131,6 +135,7 @@ struct PageManager::Impl {
 		std::atomic_flag                    lock = ATOMIC_FLAG_INIT;
 		std::array<PageState, REGION_PAGES> pages;
 	};
+	using L2Table = std::array<std::atomic<Region*>, L2_SIZE>;
 
 	Impl() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -151,7 +156,7 @@ struct PageManager::Impl {
 			Fatal("unsupported host page size %ld", static_cast<long>(host_page_size));
 		}
 #endif
-		regions = std::make_unique<std::atomic<Region*>[]>(REGION_COUNT);
+		regions_l1 = std::make_unique<std::atomic<L2Table*>[]>(L1_SIZE);
 	}
 
 	~Impl() {
@@ -166,22 +171,35 @@ struct PageManager::Impl {
 	}
 
 	Region* FindRegion(uint64_t vaddr) const noexcept {
-		return regions[vaddr / REGION_SIZE].load(std::memory_order_acquire);
+		const auto  index = vaddr / REGION_SIZE;
+		const auto* l2    = regions_l1[index >> L2_SHIFT].load(std::memory_order_acquire);
+		return l2 != nullptr ? (*l2)[index & (L2_SIZE - 1)].load(std::memory_order_acquire) : nullptr;
 	}
 
 	Region* GetOrCreateRegion(uint64_t vaddr) {
 		const auto index = vaddr / REGION_SIZE;
-		if (auto* region = regions[index].load(std::memory_order_acquire); region != nullptr) {
-			return region;
+		const auto l1    = index >> L2_SHIFT;
+		const auto l2_i  = index & (L2_SIZE - 1);
+		if (auto* l2 = regions_l1[l1].load(std::memory_order_acquire); l2 != nullptr) {
+			if (auto* region = (*l2)[l2_i].load(std::memory_order_acquire); region != nullptr) {
+				return region;
+			}
 		}
 		std::lock_guard lock(region_mutex);
-		if (auto* region = regions[index].load(std::memory_order_acquire); region != nullptr) {
+		auto*           l2 = regions_l1[l1].load(std::memory_order_acquire);
+		if (l2 == nullptr) {
+			auto table = std::make_unique<L2Table>();
+			l2         = table.get();
+			l2_storage.push_back(std::move(table));
+			regions_l1[l1].store(l2, std::memory_order_release);
+		}
+		if (auto* region = (*l2)[l2_i].load(std::memory_order_acquire); region != nullptr) {
 			return region;
 		}
 		auto  region = std::make_unique<Region>();
 		auto* ptr    = region.get();
 		region_storage.push_back(std::move(region));
-		regions[index].store(ptr, std::memory_order_release);
+		(*l2)[l2_i].store(ptr, std::memory_order_release);
 		return ptr;
 	}
 
@@ -263,9 +281,10 @@ struct PageManager::Impl {
 		}
 	}
 
-	std::unique_ptr<std::atomic<Region*>[]> regions;
-	std::vector<std::unique_ptr<Region>>    region_storage;
-	std::mutex                              region_mutex;
+	std::unique_ptr<std::atomic<L2Table*>[]> regions_l1;
+	std::vector<std::unique_ptr<L2Table>>    l2_storage;
+	std::vector<std::unique_ptr<Region>>     region_storage;
+	std::mutex                               region_mutex;
 };
 
 static_assert(std::atomic<void*>::is_always_lock_free);

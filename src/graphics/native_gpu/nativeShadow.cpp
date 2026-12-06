@@ -1834,6 +1834,9 @@ public:
 					}
 					m_unmet_by_addr.erase(it);
 				}
+				if (m_last_label.size() > 65536) {
+					m_last_label.clear();
+				}
 				m_last_label[a] = v;
 			}
 			for (const auto& w: result.unmet_waits) {
