@@ -1232,7 +1232,7 @@ static bool LogThreads() {
 	return on;
 }
 
-// By default (KYTY_THREAD_RT=0 turns it off) guest threads get the classes the PS5 gives them, where every game thread is real
+// With KYTY_THREAD_RT=1 guest threads get the classes the PS5 gives them, where every game thread is real
 // time: FIFO or round robin, a smaller priority number first, FIFO not sliced, with the CPU masks that only
 // work together with those priorities. A title's levels are ranked into the host's: 699 and 700 stay apart
 // as a linear map of 512 levels into 98 would not keep them. Guest threads keep to the 13 CPUs a title
@@ -1398,7 +1398,9 @@ static void GuestRtKeepHostThreadsOff() {
 static bool GuestRtOn() {
 	static const bool on = [] {
 		const char* v  = std::getenv("KYTY_THREAD_RT");
-		bool        rt = v == nullptr || v[0] != '0';
+		// Opt-in: with the host's real-time throttling off, a title's job workers spinning at real time on their own
+		// CPUs left the kernel's workers none (page-table updates waited 50+ ms, stutters, then the whole machine hung).
+		bool        rt = v != nullptr && v[0] == '1';
 		if (!rt && GuestLayoutMode() == 0) {
 			return false;
 		}
