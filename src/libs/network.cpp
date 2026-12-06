@@ -26,6 +26,7 @@
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
+#include "common/stringUtils.h"
 #include "common/threads.h"
 #include "kernel/fileSystem.h"
 #include "kernel/pthread.h"
@@ -1196,6 +1197,38 @@ static int ConvertGuestSockaddr(const void* addr, uint32_t addrlen, sockaddr_sto
 	return 0;
 }
 
+static bool IsLoopbackHostAddr(const sockaddr_storage& addr) {
+	if (addr.ss_family == AF_INET) {
+		const auto* in = reinterpret_cast<const sockaddr_in*>(&addr);
+		return (ntohl(in->sin_addr.s_addr) & 0xff000000u) == 0x7f000000u;
+	}
+	if (addr.ss_family == AF_INET6) {
+		const auto* in6 = reinterpret_cast<const sockaddr_in6*>(&addr);
+		return IN6_IS_ADDR_LOOPBACK(&in6->sin6_addr) != 0;
+	}
+	return false;
+}
+
+static bool IsAnyHostAddr(const sockaddr_storage& addr) {
+	if (addr.ss_family == AF_INET) {
+		const auto* in = reinterpret_cast<const sockaddr_in*>(&addr);
+		return in->sin_addr.s_addr == htonl(INADDR_ANY);
+	}
+	return false;
+}
+
+static bool IsSocketPeerLoopback(NativeSocket socket) {
+	sockaddr_storage peer {};
+	SocketLength     peer_len = sizeof(peer);
+	return ::getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &peer_len) == 0 &&
+	       IsLoopbackHostAddr(peer);
+}
+
+static bool IsLocalhostName(const char* hostname) {
+	return Common::EqualNoCase(hostname, "localhost") ||
+	       Common::EqualNoCase(hostname, "localhost.");
+}
+
 static int ConvertHostSockaddr(const sockaddr_storage* addr, SocketLength addrlen, void* out,
                                uint32_t* out_len) {
 	EXIT_IF(addr == nullptr);
@@ -1510,6 +1543,19 @@ int KYTY_SYSV_ABI NetResolverStartNtoaMultipleRecords(int rid, const char* hostn
 		info->records     = 1;
 		info->dns4records = 1;
 		return OK;
+	}
+
+	if (!Config::IsNetworkConnected()) {
+		if (IsLocalhostName(hostname)) {
+			const uint32_t loopback = htonl(INADDR_LOOPBACK);
+			std::memcpy(&info->addrs[0].addr, &loopback, sizeof(info->addrs[0].addr));
+			info->addrs[0].af = 2;
+			info->records     = 1;
+			info->dns4records = 1;
+			return OK;
+		}
+		LOGF("\t blocked DNS lookup for '%s' while offline\n", hostname);
+		return NET_ERROR_ENETDOWN;
 	}
 
 	if (!EnsureSocketBackend()) {
@@ -1973,6 +2019,17 @@ int KYTY_SYSV_ABI Bind(int s, const void* addr, uint32_t addrlen) {
 		return -1;
 	}
 
+	if (!Config::IsNetworkConnected() && !IsLoopbackHostAddr(host_addr)) {
+		if (IsAnyHostAddr(host_addr)) {
+			auto* in            = reinterpret_cast<sockaddr_in*>(&host_addr);
+			in->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			LOGF("\t constrained wildcard bind to loopback while offline\n");
+		} else {
+			LOGF("\t blocked non-loopback bind while offline\n");
+			return SetGuestSocketError(Posix::POSIX_ENETDOWN);
+		}
+	}
+
 	if (state.p2p) {
 		if (addrlen < 16) {
 			return SetGuestSocketError(Posix::POSIX_EINVAL);
@@ -2061,6 +2118,11 @@ int KYTY_SYSV_ABI Connect(int s, const void* addr, uint32_t addrlen) {
 	SocketLength     host_addrlen = 0;
 	if (ConvertGuestSockaddr(addr, addrlen, &host_addr, &host_addrlen) != 0) {
 		return -1;
+	}
+
+	if (!Config::IsNetworkConnected() && !IsLoopbackHostAddr(host_addr)) {
+		LOGF("\t blocked non-loopback connect while offline\n");
+		return SetGuestSocketError(Posix::POSIX_ENETUNREACH);
 	}
 
 	if (::connect(socket, reinterpret_cast<const sockaddr*>(&host_addr), host_addrlen) != 0) {
@@ -2403,12 +2465,20 @@ int64_t KYTY_SYSV_ABI Sendto(int s, const void* buf, uint64_t len, int flags, co
 	    std::min<uint64_t>(len, std::numeric_limits<SocketIoLength>::max()));
 	int64_t result = 0;
 	if (addr == nullptr) {
+		if (!Config::IsNetworkConnected() && !IsSocketPeerLoopback(socket)) {
+			LOGF("\t blocked non-loopback send while offline\n");
+			return SetGuestSocketError(Posix::POSIX_ENETUNREACH);
+		}
 		result = ::send(socket, static_cast<const char*>(buf), host_len, host_flags);
 	} else {
 		sockaddr_storage host_addr {};
 		SocketLength     host_addrlen = 0;
 		if (ConvertGuestSockaddr(addr, addrlen, &host_addr, &host_addrlen) != 0) {
 			return -1;
+		}
+		if (!Config::IsNetworkConnected() && !IsLoopbackHostAddr(host_addr)) {
+			LOGF("\t blocked non-loopback sendto while offline\n");
+			return SetGuestSocketError(Posix::POSIX_ENETUNREACH);
 		}
 		result = ::sendto(socket, static_cast<const char*>(buf), host_len, host_flags,
 		                  reinterpret_cast<const sockaddr*>(&host_addr), host_addrlen);
@@ -3709,6 +3779,9 @@ static void CopyIpv4Netmask(char* dst, size_t dst_size, uint8_t prefix_len) {
 
 static HostNetworkInfo QueryHostNetworkInfo() {
 	HostNetworkInfo info;
+	if (!Config::IsNetworkConnected()) {
+		return info;
+	}
 #if defined(_WIN32)
 	ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_INCLUDE_GATEWAYS;
 	ULONG size  = 0;

@@ -154,7 +154,7 @@ bool VulkanValidationEnabled() {
 }
 
 bool IsNetworkConnected() {
-	return g_config->network_connected;
+	return g_config != nullptr && g_config->network_connected;
 }
 
 bool PsnEmulationEnabled() {
