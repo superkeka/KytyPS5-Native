@@ -474,6 +474,7 @@ public:
 	struct ReplayEvent {
 		int32_t                 cs = -1; // a CS, its index in ReplayFrame::cs; -1: stream trampoline `n` published
 		uint32_t                n  = 0;
+		uint64_t                t_ns = 0; // when the title's own run did it
 		std::array<uint32_t, 8> tramp {};
 	};
 	struct ReplayCs {
@@ -497,7 +498,8 @@ public:
 			return;
 		}
 		ReplayEvent e;
-		e.n = n;
+		e.n    = n;
+		e.t_ns = ReplayNowNs();
 		for (size_t k = 0; k < e.tramp.size(); k++) {
 			e.tramp[k] = tramp[k];
 		}
@@ -542,6 +544,9 @@ public:
 	struct ReplayRun {
 		const ReplayFrame* frame  = nullptr;
 		uint32_t           passes = 0;
+		// More passes after those, each submission held back until as long after the first as in the title's own run:
+		// what the frame takes when the GPU is fed at the title's pace and nothing else differs.
+		uint32_t           paced  = 0;
 		// A gfx job that puts the frame's labels back before every pass, a compute job that stores values their waits
 		// take when a pass does not end, and a gfx job that leaves them as the title's own run of the frame had (0 bytes:
 		// none). The last is `reset` again with other values: its packets are 8 dwords each, the value the sixth, one
@@ -968,7 +973,8 @@ public:
 					f.dwords += parts[k].second;
 				}
 				ReplayEvent e;
-				e.cs = static_cast<int32_t>(f.cs.size());
+				e.cs   = static_cast<int32_t>(f.cs.size());
+				e.t_ns = ReplayNowNs();
 				f.cs.push_back(c);
 				f.events.push_back(e);
 			}
@@ -1597,7 +1603,10 @@ private:
             uint64_t seq = 0;
             return ReplaySubmit(&run.rescue, 1, own_bos, &seq) == 0;
 		};
-		for (uint32_t pass = 0; pass < run.passes && pass < kReplayMaxPasses && !stuck; pass++) {
+		const uint32_t passes  = run.passes + run.paced < kReplayMaxPasses ? run.passes + run.paced : kReplayMaxPasses;
+		const uint64_t t_first = f.events.empty() ? 0 : f.events.front().t_ns;
+		for (uint32_t pass = 0; pass < passes && !stuck; pass++) {
+			const bool     paced   = pass >= run.passes;
 			const uint64_t t_reset = ReplayNowNs();
 			if (run.reset.ib_bytes != 0) {
 				uint64_t seq = 0;
@@ -1625,6 +1634,16 @@ private:
 			bool           failed   = false;
 			run.reset_ns[pass]      = t0 - t_reset;
 			for (const ReplayEvent& e: f.events) {
+				if (paced && !failed) {
+					// No later than 200 ms in: a frame with a hitch in it is not waited out.
+					const uint64_t off  = e.t_ns > t_first ? e.t_ns - t_first : 0;
+					const uint64_t when = t0 + (off < 200000000ull ? off : 200000000ull);
+					for (uint64_t now = ReplayNowNs(); now < when; now = ReplayNowNs()) {
+						if (when - now > 100000ull) {
+							ReplaySleepUs(static_cast<long>((when - now - 60000ull) / 1000ull));
+						}
+					}
+				}
 				if (e.cs >= 0) {
 					if (failed) {
 						continue;

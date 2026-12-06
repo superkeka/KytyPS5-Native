@@ -975,7 +975,7 @@ std::atomic<bool>& DemandedCpShadowCheck() {
 	return wanted;
 }
 
-// Control socket "freeze [N] [nolabels]": one frame's gfx work run again N times with the title stopped
+// Control socket "freeze [N] [nolabels] [paced[=M]]": one frame's gfx work run again N times with the title stopped
 // (Shadow::FreezeRoundEnd). The low 16 bits are N, bit 16 leaves the labels as the frame left them.
 std::atomic<uint32_t>& DemandedFreeze() {
 	static std::atomic<uint32_t> wanted {0};
@@ -1105,13 +1105,21 @@ void StartControlSocket() {
 					std::sscanf(line.c_str(), "freeze %u", &count);
 					count = std::clamp(count != 0 ? count : 20u, 1u, 100u);
 					const bool labels = line.find("nolabels") == std::string::npos;
-					DemandedFreeze().store(count | (labels ? 0u : 0x10000u));
-					std::snprintf(reply, sizeof(reply), "ok the next whole frame runs %u more times with the title stopped (see the log)\n", count);
+					uint32_t   paced  = 0;
+					if (const size_t at = line.find("paced"); at != std::string::npos) {
+						paced = 10;
+						std::sscanf(line.c_str() + at, "paced=%u", &paced);
+						paced = std::clamp(paced, 1u, 28u);
+					}
+					DemandedFreeze().store(count | (labels ? 0u : 0x10000u) | (paced << 20u));
+					std::snprintf(reply, sizeof(reply),
+					              "ok the next whole frame runs %u more times with the title stopped, and %u times at the title's pace (see the log)\n",
+					              count, paced);
 				} else if (line == "cpshadow") {
 					DemandedCpShadowCheck().store(true);
 					std::snprintf(reply, sizeof(reply), "ok comparing the CP shadow with the CPU copy when the gfx ring is next idle (cpshadow_N.txt)\n");
 				} else {
-					std::snprintf(reply, sizeof(reply), "unknown command; try: dump [N], crumbs N, cpshadow, freeze [N] [nolabels], pad play FILE [ELAPSED], ping\n");
+					std::snprintf(reply, sizeof(reply), "unknown command; try: dump [N], crumbs N, cpshadow, freeze [N] [nolabels] [paced[=M]], pad play FILE [ELAPSED], ping\n");
 				}
 				::send(c, reply, std::strlen(reply), MSG_NOSIGNAL);
 				line.clear();
@@ -4111,13 +4119,15 @@ public:
 		std::lock_guard<std::mutex> lock(m_mutex);
 		return m_stream != StreamState::Off && (m_stream_hold || NowSecShadow() - m_stream_head_t > max_s);
 	}
-	// The freeze bench (control socket "freeze [N] [nolabels]"): the gfx jobs of one frame, from the worker's round end
+	// The freeze bench (control socket "freeze [N] [nolabels] [paced[=M]]"): the gfx jobs of one frame, from the worker's round end
 	// after one flip to the round end after the next, are noted as they go to the kernel (NativeSubmitter::ReplayFrame).
 	// Then the process is stopped and a helper submits the same jobs N more times, each pass timed from its first
 	// submission to its last fence, with nothing else of the title running: no translation, no guest threads, no compute
 	// queues. A pass against the live frame's time tells what the same GPU work costs without the rest of the title.
 	// Before each pass a job of ours puts back what the frame's labels held before their waits (those a GPU write of
 	// the frame meets; "nolabels" leaves them, so no wait of the frame blocks). Guest memory is not touched otherwise.
+	// "paced" adds M passes (10) in which each submission goes out as long after the first as in the title's own run:
+	// between the two kinds of pass lies what the title's pace of feeding the GPU costs the frame.
 	[[nodiscard]] bool FreezeOn() const { return m_freeze_on.load(std::memory_order_relaxed); }
 	// LabelPipeline::Emit: a piece has gone into a gfx ring's batch. `held_wait`: with its held wait left to the GPU.
 	void FreezeNotePiece(const Pm4Segment& seg, bool held_wait) {
@@ -4180,6 +4190,7 @@ public:
 			}
 			m_freeze_passes = std::clamp(want & 0xffffu, 1u, NativeSubmitter::kReplayMaxPasses);
 			m_freeze_labels = (want & 0x10000u) == 0;
+			m_freeze_paced  = (want >> 20u) & 0xffu;
 			m_freeze_tries  = 0;
 			m_freeze_state  = FreezeState::Armed;
 			m_freeze_on.store(true, std::memory_order_relaxed);
@@ -7508,6 +7519,7 @@ private:
 		std::vector<uint64_t>      words; // each 32-bit word of the labels a pass puts back, in the jobs' order
 		run.frame        = &f;
 		run.passes       = m_freeze_passes;
+		run.paced        = m_freeze_paced;
 		run.flag_offset  = kStreamFlagOffset;
 		run.done_offset  = kStreamDoneOffset;
 		run.tramp_offset = kStreamTrampOffset;
@@ -7568,15 +7580,16 @@ private:
 		const int32_t err = run.err;
 		std::fprintf(stderr, "native freeze: %s%s%s: %u of %u passes, the title stopped for %.0f ms (its own jobs ended %.1f ms in)%s%s\n",
 		             kWhy[status >= 0 && status <= 6 ? status : 0], err != 0 ? ", " : "", err < 0 ? std::strerror(-err) : (err > 0 ? "timed out" : ""),
-		             static_cast<uint32_t>(run.done), run.passes, stopped_ms, static_cast<double>(run.title_ns) / 1e6,
+		             static_cast<uint32_t>(run.done), run.passes + run.paced, stopped_ms, static_cast<double>(run.title_ns) / 1e6,
 		             run.rescued ? "; A PASS DID NOT END BY ITSELF: values the labels' waits take were stored from a compute ring" : "",
 		             run.restore_err != 0 ? "; THE LABELS WERE NOT PUT BACK as the title's run left them" : "");
 		const uint32_t done = run.done;
-		if (done != 0) {
+		const uint32_t fast = std::min(done, run.passes);
+		if (fast != 0) {
 			std::string         line;
 			std::vector<double> ms;
 			double              submit = 0.0, labels = 0.0;
-			for (uint32_t i = 0; i < done; i++) {
+			for (uint32_t i = 0; i < fast; i++) {
 				char one[32];
 				std::snprintf(one, sizeof(one), " %.2f", static_cast<double>(run.pass_ns[i]) / 1e6);
 				line += one;
@@ -7589,7 +7602,40 @@ private:
 			std::fprintf(stderr,
 			             "native freeze: a pass takes %.2f ms (median; %.2f to %.2f), of which the submissions go out in %.2f ms; "
 			             "the labels' job before it %.2f ms; frame taken at %.3f s (flips.csv t_s)\n",
-			             ms[ms.size() / 2], ms.front(), ms.back(), submit / done, labels / done, t0);
+			             ms[ms.size() / 2], ms.front(), ms.back(), submit / fast, labels / fast, t0);
+		}
+		if (done > fast) {
+			// The same frame fed as the title fed it: when each submission went out in its own run, and what a pass
+			// takes then.
+			std::string    line;
+			const uint64_t first = f.events.front().t_ns;
+			for (const auto& e: f.events) {
+				char one[32];
+				if (e.cs >= 0) {
+					std::snprintf(one, sizeof(one), " [%.1f]", static_cast<double>(e.t_ns - first) / 1e6);
+				} else {
+					std::snprintf(one, sizeof(one), " %.1f", static_cast<double>(e.t_ns - first) / 1e6);
+				}
+				line += one;
+			}
+			std::fprintf(stderr, "native freeze: the title's own run, each submission in ms after the first ([a job], a stream part):%s\n",
+			             line.c_str());
+			line.clear();
+			std::vector<double> ms;
+			double              submit = 0.0;
+			for (uint32_t i = fast; i < done; i++) {
+				char one[32];
+				std::snprintf(one, sizeof(one), " %.2f", static_cast<double>(run.pass_ns[i]) / 1e6);
+				line += one;
+				ms.push_back(static_cast<double>(run.pass_ns[i]) / 1e6);
+				submit += static_cast<double>(run.submit_ns[i]) / 1e6;
+			}
+			std::sort(ms.begin(), ms.end());
+			std::fprintf(stderr, "native freeze: passes at the title's pace, ms:%s\n", line.c_str());
+			std::fprintf(stderr,
+			             "native freeze: a pass at the title's pace takes %.2f ms (median; %.2f to %.2f), the last submission going out %.2f ms "
+			             "in\n",
+			             ms[ms.size() / 2], ms.front(), ms.back(), submit / (done - fast));
 		}
 		std::fflush(stderr);
 		m_freeze_state = FreezeState::Idle;
@@ -7612,6 +7658,7 @@ private:
 	FreezeState                              m_freeze_state  = FreezeState::Idle;
 	uint32_t                                 m_freeze_passes = 0;
 	bool                                     m_freeze_labels = true;
+	uint32_t                                 m_freeze_paced  = 0; // more passes, fed at the title's pace
 	uint32_t                                 m_freeze_tries  = 0;
 	uint32_t                                 m_freeze_rounds = 0;
 	uint32_t                                 m_freeze_unmet  = 0;
