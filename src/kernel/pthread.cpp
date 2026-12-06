@@ -1246,8 +1246,8 @@ static bool LogThreads() {
 // fault of every other thread waits behind it. There it stays off with a message, and KYTY_THREAD_LAYOUT still splits
 // the CPUs the process has: the first ones for the title's threads, anywhere on them, the last 3 for Kyty's.
 //
-// It needs RLIMIT_RTPRIO of at least 98 or CAP_SYS_NICE, and is left off with a message otherwise (threads then run as
-// before, wherever the host puts them, unless KYTY_THREAD_LAYOUT asks for the layout alone). Round
+// It needs RLIMIT_RTPRIO of at least 98 or CAP_SYS_NICE, and is left off with a message otherwise (threads then keep the
+// layout without the priorities, unless KYTY_THREAD_LAYOUT=0). Round
 // robin slices 4 ms on the PS5 and 100 ms by default here: kernel.sched_rr_timeslice_ms=4 (root).
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 
@@ -1312,13 +1312,13 @@ static const HostCpus& GetHostCpus() {
 	return cpus;
 }
 
-// KYTY_THREAD_LAYOUT: the PS5's CPU layout without real-time priorities (the launcher's user manager gives none). =host:
-// Kyty's own threads on CPUs 13-15, as the PS5 keeps them for the system, the title's threads on 0-12 wherever the host
-// puts them; =1: also each title thread on its own mask, as with KYTY_THREAD_RT.
+// KYTY_THREAD_LAYOUT: the PS5's CPU layout without real-time priorities. By default (=1) Kyty's own threads keep to CPUs
+// 13-15, as the PS5 keeps them for the system, and each title thread to its own mask; =host: the title's threads on
+// 0-12 wherever the host puts them; =0: neither, threads wherever the host puts them.
 static int GuestLayoutMode() {
 	static const int mode = [] {
 		const char* v = std::getenv("KYTY_THREAD_LAYOUT");
-		return v == nullptr ? 0 : std::strcmp(v, "1") == 0 ? 1 : std::strcmp(v, "host") == 0 ? 2 : 0;
+		return v == nullptr || std::strcmp(v, "1") == 0 ? 1 : std::strcmp(v, "host") == 0 ? 2 : 0;
 	}();
 	return mode;
 }
