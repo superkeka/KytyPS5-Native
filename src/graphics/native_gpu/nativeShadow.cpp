@@ -975,7 +975,7 @@ std::atomic<bool>& DemandedCpShadowCheck() {
 	return wanted;
 }
 
-// Control socket "freeze [N] [nolabels] [paced[=M]]": one frame's gfx work run again N times with the title stopped
+// Control socket "freeze [N] [nolabels] [paced[=M]] [ready[=M]]": one frame's gfx work run again N times with the title stopped
 // (Shadow::FreezeRoundEnd). The low 16 bits are N, bit 16 leaves the labels as the frame left them.
 std::atomic<uint32_t>& DemandedFreeze() {
 	static std::atomic<uint32_t> wanted {0};
@@ -1111,15 +1111,22 @@ void StartControlSocket() {
 						std::sscanf(line.c_str() + at, "paced=%u", &paced);
 						paced = std::clamp(paced, 1u, 28u);
 					}
-					DemandedFreeze().store(count | (labels ? 0u : 0x10000u) | (paced << 20u));
+					uint32_t ready = 0;
+					if (const size_t at = line.find("ready"); at != std::string::npos) {
+						ready = 10;
+						std::sscanf(line.c_str() + at, "ready=%u", &ready);
+						ready = std::clamp(ready, 1u, 28u);
+					}
+					DemandedFreeze().store(count | (labels ? 0u : 0x10000u) | (paced << 20u) | (ready << 25u));
 					std::snprintf(reply, sizeof(reply),
-					              "ok the next whole frame runs %u more times with the title stopped, and %u times at the title's pace (see the log)\n",
-					              count, paced);
+					              "ok the next whole frame runs %u more times with the title stopped, %u times at the title's pace and %u "
+					              "times as its buffers came (see the log)\n",
+					              count, paced, ready);
 				} else if (line == "cpshadow") {
 					DemandedCpShadowCheck().store(true);
 					std::snprintf(reply, sizeof(reply), "ok comparing the CP shadow with the CPU copy when the gfx ring is next idle (cpshadow_N.txt)\n");
 				} else {
-					std::snprintf(reply, sizeof(reply), "unknown command; try: dump [N], crumbs N, cpshadow, freeze [N] [nolabels] [paced[=M]], pad play FILE [ELAPSED], ping\n");
+					std::snprintf(reply, sizeof(reply), "unknown command; try: dump [N], crumbs N, cpshadow, freeze [N] [nolabels] [paced[=M]] [ready[=M]], pad play FILE [ELAPSED], ping\n");
 				}
 				::send(c, reply, std::strlen(reply), MSG_NOSIGNAL);
 				line.clear();
@@ -4127,8 +4134,22 @@ public:
 	// Before each pass a job of ours puts back what the frame's labels held before their waits (those a GPU write of
 	// the frame meets; "nolabels" leaves them, so no wait of the frame blocks). Guest memory is not touched otherwise.
 	// "paced" adds M passes (10) in which each submission goes out as long after the first as in the title's own run:
-	// between the two kinds of pass lies what the title's pace of feeding the GPU costs the frame.
+	// between the two kinds of pass lies what the title's pace of feeding the GPU costs the frame. "ready" adds M (10)
+	// in which each goes out when the title had made its content runnable (its buffer submitted, the REWIND before it
+	// valid): the same pace less the time the translation takes. A REWIND found valid counts from the buffer's
+	// submission, so these passes are the least the frame takes at the title's pace, not the exact time.
 	[[nodiscard]] bool FreezeOn() const { return m_freeze_on.load(std::memory_order_relaxed); }
+	// LabelPipeline::Emit: the piece about to go into a gfx ring's batch was the title's to run from `t` on.
+	void FreezeNoteAvail(double t) {
+#if KYTY_GEM_BACKING_SUPPORTED
+		std::lock_guard<std::mutex> lock(m_mutex);
+		if (m_freeze_state == FreezeState::Capturing) {
+			m_submitter->NoteReplayAvail(static_cast<uint64_t>(t * 1e9));
+		}
+#else
+		(void)t;
+#endif
+	}
 	// LabelPipeline::Emit: a piece has gone into a gfx ring's batch. `held_wait`: with its held wait left to the GPU.
 	void FreezeNotePiece(const Pm4Segment& seg, bool held_wait) {
 #if KYTY_GEM_BACKING_SUPPORTED
@@ -4190,7 +4211,8 @@ public:
 			}
 			m_freeze_passes = std::clamp(want & 0xffffu, 1u, NativeSubmitter::kReplayMaxPasses);
 			m_freeze_labels = (want & 0x10000u) == 0;
-			m_freeze_paced  = (want >> 20u) & 0xffu;
+			m_freeze_paced  = (want >> 20u) & 0x1fu;
+			m_freeze_ready  = (want >> 25u) & 0x1fu;
 			m_freeze_tries  = 0;
 			m_freeze_state  = FreezeState::Armed;
 			m_freeze_on.store(true, std::memory_order_relaxed);
@@ -7520,6 +7542,7 @@ private:
 		run.frame        = &f;
 		run.passes       = m_freeze_passes;
 		run.paced        = m_freeze_paced;
+		run.ready        = m_freeze_ready;
 		run.flag_offset  = kStreamFlagOffset;
 		run.done_offset  = kStreamDoneOffset;
 		run.tramp_offset = kStreamTrampOffset;
@@ -7580,7 +7603,7 @@ private:
 		const int32_t err = run.err;
 		std::fprintf(stderr, "native freeze: %s%s%s: %u of %u passes, the title stopped for %.0f ms (its own jobs ended %.1f ms in)%s%s\n",
 		             kWhy[status >= 0 && status <= 6 ? status : 0], err != 0 ? ", " : "", err < 0 ? std::strerror(-err) : (err > 0 ? "timed out" : ""),
-		             static_cast<uint32_t>(run.done), run.passes + run.paced, stopped_ms, static_cast<double>(run.title_ns) / 1e6,
+		             static_cast<uint32_t>(run.done), run.passes + run.paced + run.ready, stopped_ms, static_cast<double>(run.title_ns) / 1e6,
 		             run.rescued ? "; A PASS DID NOT END BY ITSELF: values the labels' waits take were stored from a compute ring" : "",
 		             run.restore_err != 0 ? "; THE LABELS WERE NOT PUT BACK as the title's run left them" : "");
 		const uint32_t done = run.done;
@@ -7604,26 +7627,33 @@ private:
 			             "the labels' job before it %.2f ms; frame taken at %.3f s (flips.csv t_s)\n",
 			             ms[ms.size() / 2], ms.front(), ms.back(), submit / fast, labels / fast, t0);
 		}
-		if (done > fast) {
-			// The same frame fed as the title fed it: when each submission went out in its own run, and what a pass
-			// takes then.
+		// The same frame fed as the title fed it, then fed as the title's buffers came: when each submission went out
+		// (or could have), and what a pass takes then.
+		auto group = [&](uint32_t from, uint32_t to, bool ready) {
+			if (to <= from) {
+				return;
+			}
+			ready = ready && f.events.front().avail_ns != 0; // not known: the helper ran them at the title's pace
 			std::string    line;
-			const uint64_t first = f.events.front().t_ns;
+			const uint64_t first = ready ? f.events.front().avail_ns : f.events.front().t_ns;
+			uint64_t       lead  = 0;
 			for (const auto& e: f.events) {
+				const uint64_t at = ready ? e.avail_ns : e.t_ns;
+				lead              = at > first && at - first > lead ? at - first : lead;
 				char one[32];
 				if (e.cs >= 0) {
-					std::snprintf(one, sizeof(one), " [%.1f]", static_cast<double>(e.t_ns - first) / 1e6);
+					std::snprintf(one, sizeof(one), " [%.1f]", static_cast<double>(lead) / 1e6);
 				} else {
-					std::snprintf(one, sizeof(one), " %.1f", static_cast<double>(e.t_ns - first) / 1e6);
+					std::snprintf(one, sizeof(one), " %.1f", static_cast<double>(lead) / 1e6);
 				}
 				line += one;
 			}
-			std::fprintf(stderr, "native freeze: the title's own run, each submission in ms after the first ([a job], a stream part):%s\n",
-			             line.c_str());
+			std::fprintf(stderr, "native freeze: %s, each submission in ms after the first ([a job], a stream part):%s\n",
+			             ready ? "as the title's buffers came (submitted, or the REWIND before them valid)" : "the title's own run", line.c_str());
 			line.clear();
 			std::vector<double> ms;
 			double              submit = 0.0;
-			for (uint32_t i = fast; i < done; i++) {
+			for (uint32_t i = from; i < to; i++) {
 				char one[32];
 				std::snprintf(one, sizeof(one), " %.2f", static_cast<double>(run.pass_ns[i]) / 1e6);
 				line += one;
@@ -7631,12 +7661,13 @@ private:
 				submit += static_cast<double>(run.submit_ns[i]) / 1e6;
 			}
 			std::sort(ms.begin(), ms.end());
-			std::fprintf(stderr, "native freeze: passes at the title's pace, ms:%s\n", line.c_str());
-			std::fprintf(stderr,
-			             "native freeze: a pass at the title's pace takes %.2f ms (median; %.2f to %.2f), the last submission going out %.2f ms "
-			             "in\n",
-			             ms[ms.size() / 2], ms.front(), ms.back(), submit / (done - fast));
-		}
+			const char* what = ready ? "fed as the title's buffers came" : "at the title's pace";
+			std::fprintf(stderr, "native freeze: passes %s, ms:%s\n", what, line.c_str());
+			std::fprintf(stderr, "native freeze: a pass %s takes %.2f ms (median; %.2f to %.2f), the last submission going out %.2f ms in\n", what,
+			             ms[ms.size() / 2], ms.front(), ms.back(), submit / (to - from));
+		};
+		group(fast, std::min(done, run.passes + run.paced), false);
+		group(run.passes + run.paced, done, true);
 		std::fflush(stderr);
 		m_freeze_state = FreezeState::Idle;
 		m_freeze_on.store(false, std::memory_order_relaxed);
@@ -7659,6 +7690,7 @@ private:
 	uint32_t                                 m_freeze_passes = 0;
 	bool                                     m_freeze_labels = true;
 	uint32_t                                 m_freeze_paced  = 0; // more passes, fed at the title's pace
+	uint32_t                                 m_freeze_ready  = 0; // and more, fed as the title's buffers came
 	uint32_t                                 m_freeze_tries  = 0;
 	uint32_t                                 m_freeze_rounds = 0;
 	uint32_t                                 m_freeze_unmet  = 0;
@@ -8317,6 +8349,7 @@ private:
 		const uint32_t* flatten_stop = nullptr; // RewindStop::deep: the job ends there, down its chain
 		bool            keep_open    = false;   // KYTY_NATIVE_GPU_REWIND_STREAM: cut at a REWIND, its stream stays open
 		bool            continues    = false;   // the rest after such a cut: it carries on in the open stream
+		double          avail        = 0.0;     // the rest behind a REWIND: when that was seen valid (else `enqueued` counts)
 	};
 	// What runs once a buffer is done.
 	struct Done {
@@ -8361,6 +8394,7 @@ private:
 		uint64_t              made = 0; // m_emits when it was translated: later emits carry writes it may wait for
 		bool                  cp_own = false; // CP shadowing: translated with shadow preambles (Pm4TranslateResult::cp_shadow)
 		std::vector<uint32_t> cp_resume;      // and, a streamed chunk's first piece, its resume
+		double                avail = 0.0;    // Job::avail of its buffer (the freeze bench)
 	};
 	struct Entry {
 		uint64_t              seq;
@@ -8556,6 +8590,7 @@ private:
 			if (m_rewind_rest && (__atomic_load_n(&m_rewind_rest->buffer[1], __ATOMIC_ACQUIRE) & 0x80000000u) != 0) {
 				// The title set the REWIND valid: the rest of its buffer, then what waited behind it, then the new jobs.
 				std::deque<Job> round;
+				m_rewind_rest->avail = picked;
 				round.push_back(std::move(*m_rewind_rest));
 				m_rewind_rest.reset();
 				{
@@ -8703,6 +8738,7 @@ private:
 		done->size_dw  = job.size_dw;
 		done->enqueued = job.enqueued;
 		done->picked   = picked;
+		m_job_avail    = job.avail != 0.0 ? job.avail : job.enqueued;
 		Shadow::Instance().NoteTraceEnqueued(job.enqueued); // KYTY_NATIVE_GPU_SPAN_DUMP
 		// KYTY_NATIVE_GPU_AGR_TEST=1: what goes to queue 0 goes through the AGR queue instead, which runs the AGR
 		// queue's path (its translator, the holds of a shared ring) on titles that never submit to it. Kyty's own
@@ -8780,6 +8816,7 @@ private:
 		for (size_t k = 0; k < r.segments.size(); k++) {
 			Piece p;
 			p.made   = made;
+			p.avail  = m_job_avail;
 			p.cp_own = r.cp_shadow;
 			if (k == 0) {
 				p.cp_resume = std::move(r.cp_shadow_resume);
@@ -9558,6 +9595,9 @@ private:
 				             p.ib[bad]);
 				Shadow::Instance().DisableNow("packet check");
 			} else {
+				if (p.avail != 0.0 && Shadow::GfxSlot(slot) && Shadow::Instance().FreezeOn()) {
+					Shadow::Instance().FreezeNoteAvail(p.avail);
+				}
 				Shadow::Instance().AppendBatch(p.ib, slot, CpShadowPiece {p.cp_own, p.seg.cp_shadow_head, p.cp_resume},
 				                               AuditPiece {queue, m_slot_seq[slot], audit ? static_cast<uint32_t>(m_audit_recs.size()) : 0u});
 				m_appended = true;
@@ -9997,6 +10037,7 @@ private:
 	uint64_t                                m_seq         = 0;
 	bool                                    m_appended    = false;
 	bool                                    m_freeze_flip = false; // a flip has gone into a batch (Shadow::FreezeRoundEnd)
+	double                                  m_job_avail   = 0.0;   // Job::avail of the buffer being translated
 	std::unordered_map<uint64_t, RingWrite> m_ring; // label -> the latest write emitted into the ring
 	size_t                                  m_ring_sweep_at = 16384; // m_ring size that triggers its next sweep
 	uint64_t                                m_batch = 1; // the batch being appended to (RingWrite::batch)

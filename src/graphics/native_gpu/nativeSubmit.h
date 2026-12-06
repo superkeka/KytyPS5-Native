@@ -475,6 +475,7 @@ public:
 		int32_t                 cs = -1; // a CS, its index in ReplayFrame::cs; -1: stream trampoline `n` published
 		uint32_t                n  = 0;
 		uint64_t                t_ns = 0; // when the title's own run did it
+		uint64_t                avail_ns = 0; // when the title had made runnable all that it carries (NoteReplayAvail)
 		std::array<uint32_t, 8> tramp {};
 	};
 	struct ReplayCs {
@@ -492,14 +493,24 @@ public:
 		uint64_t                                           dwords = 0;
 		uint32_t                                           parts  = 0; // stream parts
 	};
-	void SetReplayCapture(ReplayFrame* frame) { m_replay = frame; }
+	void SetReplayCapture(ReplayFrame* frame) {
+		m_replay          = frame;
+		m_replay_avail_ns = 0;
+	}
+	// What goes into a batch next was the title's to run from `ns` on: its buffer submitted, the REWIND before it valid.
+	void NoteReplayAvail(uint64_t ns) {
+		if (m_replay != nullptr && ns > m_replay_avail_ns) {
+			m_replay_avail_ns = ns;
+		}
+	}
 	void NoteReplayPublish(uint32_t n, const volatile uint32_t* tramp) {
 		if (m_replay == nullptr) {
 			return;
 		}
 		ReplayEvent e;
-		e.n    = n;
-		e.t_ns = ReplayNowNs();
+		e.n        = n;
+		e.t_ns     = ReplayNowNs();
+		e.avail_ns = m_replay_avail_ns;
 		for (size_t k = 0; k < e.tramp.size(); k++) {
 			e.tramp[k] = tramp[k];
 		}
@@ -547,6 +558,9 @@ public:
 		// More passes after those, each submission held back until as long after the first as in the title's own run:
 		// what the frame takes when the GPU is fed at the title's pace and nothing else differs.
 		uint32_t           paced  = 0;
+		// And more after those, each submission going out as soon as the title had made its content runnable, as long
+		// after the first's as then: the title's pace without the time the translation takes.
+		uint32_t           ready  = 0;
 		// A gfx job that puts the frame's labels back before every pass, a compute job that stores values their waits
 		// take when a pass does not end, and a gfx job that leaves them as the title's own run of the frame had (0 bytes:
 		// none). The last is `reset` again with other values: its packets are 8 dwords each, the value the sixth, one
@@ -973,8 +987,9 @@ public:
 					f.dwords += parts[k].second;
 				}
 				ReplayEvent e;
-				e.cs   = static_cast<int32_t>(f.cs.size());
-				e.t_ns = ReplayNowNs();
+				e.cs       = static_cast<int32_t>(f.cs.size());
+				e.t_ns     = ReplayNowNs();
+				e.avail_ns = m_replay_avail_ns;
 				f.cs.push_back(c);
 				f.events.push_back(e);
 			}
@@ -1603,10 +1618,14 @@ private:
             uint64_t seq = 0;
             return ReplaySubmit(&run.rescue, 1, own_bos, &seq) == 0;
 		};
-		const uint32_t passes  = run.passes + run.paced < kReplayMaxPasses ? run.passes + run.paced : kReplayMaxPasses;
+		const uint32_t all     = run.passes + run.paced + run.ready;
+		const uint32_t passes  = all < kReplayMaxPasses ? all : kReplayMaxPasses;
 		const uint64_t t_first = f.events.empty() ? 0 : f.events.front().t_ns;
+		const uint64_t a_first = f.events.empty() ? 0 : f.events.front().avail_ns;
 		for (uint32_t pass = 0; pass < passes && !stuck; pass++) {
 			const bool     paced   = pass >= run.passes;
+			const bool     ready   = pass >= run.passes + run.paced && a_first != 0;
+			uint64_t       lead    = 0; // ready: the latest content so far, after the first's
 			const uint64_t t_reset = ReplayNowNs();
 			if (run.reset.ib_bytes != 0) {
 				uint64_t seq = 0;
@@ -1636,7 +1655,11 @@ private:
 			for (const ReplayEvent& e: f.events) {
 				if (paced && !failed) {
 					// No later than 200 ms in: a frame with a hitch in it is not waited out.
-					const uint64_t off  = e.t_ns > t_first ? e.t_ns - t_first : 0;
+					uint64_t off = e.t_ns > t_first ? e.t_ns - t_first : 0;
+					if (ready) {
+						lead = e.avail_ns > a_first && e.avail_ns - a_first > lead ? e.avail_ns - a_first : lead;
+						off  = lead;
+					}
 					const uint64_t when = t0 + (off < 200000000ull ? off : 200000000ull);
 					for (uint64_t now = ReplayNowNs(); now < when; now = ReplayNowNs()) {
 						if (when - now > 100000ull) {
@@ -1723,7 +1746,8 @@ private:
 			run.restore_err = r;
 		}
 	}
-	ReplayFrame* m_replay = nullptr; // SetReplayCapture
+	ReplayFrame* m_replay          = nullptr; // SetReplayCapture
+	uint64_t     m_replay_avail_ns = 0;
 
 	// A free slot, or one whose submission has finished; failing that the oldest slot of `target`'s
 	// own ring, so a compute ring parked on a WAIT_REG_MEM never holds up the submission that would
