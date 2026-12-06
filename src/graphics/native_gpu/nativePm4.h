@@ -560,6 +560,11 @@ struct WaitCond {
 	uint32_t function = 3;
 	bool     wide     = false; // WAIT_REG_MEM_64
 	bool     pfp      = false; // ENGINE_SEL = PFP
+	// What the label held when the wait was translated: `seen` (unmasked), `unmet` when that did not meet the wait, and
+	// `own` when a GPU write earlier in the same buffer meets it. A frame replay puts `seen` back before each pass.
+	uint64_t seen     = 0;
+	bool     unmet    = false;
+	bool     own      = false;
 
 	[[nodiscard]] bool Met(uint64_t value) const;
 };

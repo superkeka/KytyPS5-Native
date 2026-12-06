@@ -11,6 +11,13 @@
 
 #if KYTY_GEM_BACKING_SUPPORTED
 
+#include <sched.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <bitset>
@@ -452,7 +459,159 @@ public:
 		m_slot[slot].seq    = head_seq;
 		m_slot[slot].target = target;
 		m_slot[slot].order  = ++m_slot_order;
+		if (m_replay != nullptr && target.ip_type == AMDGPU_HW_IP_GFX) {
+			m_replay->slots.emplace_back(slot, m_slot[slot].order);
+			m_replay->dwords += ib.size();
+			m_replay->parts++;
+		}
 		return m_ib_va + slot * kSlotSize;
+	}
+
+	// Frame replay (Shadow's "freeze" control command): what one frame's gfx jobs were, kept so that a helper process can
+	// run them again and again with the title standing still, and time each run. While a frame is set (SetReplayCapture),
+	// every gfx CS, every stream part and every stream trampoline published is noted in it, in order. The IBs stay in
+	// their slots: a frame whose slots were reused before the replay is not replayed.
+	struct ReplayEvent {
+		int32_t                 cs = -1; // a CS, its index in ReplayFrame::cs; -1: stream trampoline `n` published
+		uint32_t                n  = 0;
+		std::array<uint32_t, 8> tramp {};
+	};
+	struct ReplayCs {
+		uint32_t first_ib = 0; // in ReplayFrame::ibs
+		uint32_t ibs      = 0;
+		uint32_t bos      = 0; // in ReplayFrame::bo_lists
+		uint32_t ring     = 0;
+	};
+	struct ReplayFrame {
+		std::vector<ReplayEvent>                           events;
+		std::vector<ReplayCs>                              cs;
+		std::vector<drm_amdgpu_cs_chunk_ib>                ibs;
+		std::vector<std::vector<drm_amdgpu_bo_list_entry>> bo_lists;
+		std::vector<std::pair<uint32_t, uint64_t>>         slots; // a slot an IB of the frame sits in, and its order then
+		uint64_t                                           dwords = 0;
+		uint32_t                                           parts  = 0; // stream parts
+	};
+	void SetReplayCapture(ReplayFrame* frame) { m_replay = frame; }
+	void NoteReplayPublish(uint32_t n, const volatile uint32_t* tramp) {
+		if (m_replay == nullptr) {
+			return;
+		}
+		ReplayEvent e;
+		e.n = n;
+		for (size_t k = 0; k < e.tramp.size(); k++) {
+			e.tramp[k] = tramp[k];
+		}
+		m_replay->events.push_back(e);
+	}
+	// A job of the replay's own (not the title's): `ib` copied into a slot outside the frame whose submission has ended.
+	// The IB chunk to submit it with; 0 bytes when no slot is free.
+	drm_amdgpu_cs_chunk_ib WriteReplayIb(std::span<const uint32_t> ib, ReplayFrame& frame, RingTarget target) {
+		drm_amdgpu_cs_chunk_ib info;
+		std::memset(&info, 0, sizeof(info));
+		if (ib.empty() || ib.size() * 4 > kSlotSize) {
+			return info;
+		}
+		for (const uint32_t i: SlotsByAge()) {
+			const bool used = std::any_of(frame.slots.begin(), frame.slots.end(), [i](const auto& s) { return s.first == i; });
+			if (used || (m_slot[i].seq != 0 && !WaitSeq(m_slot[i].seq, 0.0, m_slot[i].target))) {
+				continue;
+			}
+			std::memcpy(static_cast<uint8_t*>(m_ib_cpu) + i * kSlotSize, ib.data(), ib.size() * 4);
+			m_slot[i].order = ++m_slot_order; // its submission has ended: the slot is free again once the replay is over
+			frame.slots.emplace_back(i, m_slot[i].order);
+			info.va_start = m_ib_va + i * kSlotSize;
+			info.ib_bytes = static_cast<uint32_t>(ib.size() * 4);
+			info.ip_type  = target.ip_type;
+			info.ring     = target.ring;
+			return info;
+		}
+		return info;
+	}
+
+	static constexpr uint32_t kReplayMaxPasses = 128;
+	static constexpr uint32_t kReplayMaxIbs    = 16; // IBs of one CS
+	enum ReplayStatus : int32_t {
+		kReplayOk = 0,
+		kReplaySlotsReused,  // an IB of the frame was overwritten before the title stood still
+		kReplayTitleBusy,    // the title's own jobs did not end
+		kReplayResetFailed,  // the job that puts the labels back
+		kReplaySubmitFailed, // a CS of the frame was refused
+		kReplayStuck,        // a pass did not end, and the rescue did not end it either
+		kReplayNoHelper,
+	};
+	struct ReplayRun {
+		const ReplayFrame* frame  = nullptr;
+		uint32_t           passes = 0;
+		// A gfx job that puts the frame's labels back before every pass, a compute job that stores values their waits
+		// take when a pass does not end, and a gfx job that leaves them as the title's own run of the frame had (0 bytes:
+		// none). The last is `reset` again with other values: its packets are 8 dwords each, the value the sixth, one
+		// packet for each of `words`, whose values the helper reads once the title's jobs have ended.
+		drm_amdgpu_cs_chunk_ib reset {};
+		drm_amdgpu_cs_chunk_ib rescue {};
+		drm_amdgpu_cs_chunk_ib restore {};
+		const uint64_t*        words      = nullptr;
+		uint32_t               word_count = 0;
+		// The stream's words in the scratch area (Shadow's layout).
+		uint32_t flag_offset  = 0;
+		uint32_t done_offset  = 0;
+		uint32_t tramp_offset = 0;
+		uint32_t tramps       = 0;
+		// What the helper found.
+		volatile int32_t status   = kReplayOk;
+		volatile int32_t err      = 0;
+		volatile uint32_t done    = 0; // passes that ended
+		volatile bool     rescued = false;
+		volatile bool     over    = false;
+		volatile int32_t  restore_err = 0; // the job that leaves the labels as they were
+		uint64_t          title_ns = 0; // from the stop until the title's own jobs had ended
+		std::array<uint64_t, kReplayMaxPasses> pass_ns {};   // the frame's jobs: from the first submission to the last fence
+		std::array<uint64_t, kReplayMaxPasses> submit_ns {}; // of it, until the last submission had gone
+		std::array<uint64_t, kReplayMaxPasses> reset_ns {};  // the labels put back, before it
+	};
+	// Stops the whole process (SIGSTOP from a helper that shares its memory and files), runs `run.frame` `run.passes`
+	// times and lets the process go on. The caller holds whatever keeps other threads from submitting meanwhile; it
+	// returns once the helper is gone. False when the helper could not be started.
+	bool RunReplay(ReplayRun& run) {
+		for (const ReplayCs& c: run.frame->cs) {
+			if (c.ibs == 0 || c.ibs > kReplayMaxIbs) {
+				run.status = kReplaySubmitFailed;
+				run.err    = -E2BIG;
+				return false;
+			}
+		}
+		const size_t stack_size = 512 * 1024;
+		void*        stack      = ::mmap(nullptr, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+		if (stack == MAP_FAILED) {
+			run.status = kReplayNoHelper;
+			run.err    = -errno;
+			return false;
+		}
+		ReplayHelper helper {this, &run, ::getpid()};
+		ReplayParent() = helper.parent;
+		// No exit signal: the title's own SIGCHLD handling never hears of the helper.
+		const int pid = ::clone(ReplayHelperMain, static_cast<uint8_t*>(stack) + stack_size, CLONE_VM | CLONE_FILES | CLONE_FS, &helper);
+		if (pid < 0) {
+			run.status = kReplayNoHelper;
+			run.err    = -errno;
+			::munmap(stack, stack_size);
+			return false;
+		}
+		int st = 0;
+		int r  = 0;
+		do {
+			r = ::waitpid(pid, &st, __WALL);
+		} while (r < 0 && errno == EINTR);
+		if (r < 0) {
+			// Reaped by someone else: its last store says it is past everything that uses the stack but its exit.
+			for (int i = 0; i < 20000 && !run.over; i++) {
+				struct timespec nap = {0, 1000000};
+				nanosleep(&nap, nullptr);
+			}
+			struct timespec nap = {0, 100000000};
+			nanosleep(&nap, nullptr);
+		}
+		::munmap(stack, stack_size);
+		return true;
 	}
 
 	// Called before Submit blocks on a slot still in use (Shadow ends an open stream there).
@@ -790,6 +949,28 @@ public:
 				m_slot[used].seq    = seq;
 				m_slot[used].target = target;
 				m_slot[used].order  = ++m_slot_order;
+			}
+			if (m_replay != nullptr && target.ip_type == AMDGPU_HW_IP_GFX) {
+				ReplayFrame& f = *m_replay;
+				ReplayCs     c;
+				c.first_ib = static_cast<uint32_t>(f.ibs.size());
+				c.ibs      = static_cast<uint32_t>(ib_infos.size());
+				c.ring     = target.ring;
+				f.ibs.insert(f.ibs.end(), ib_infos.begin(), ib_infos.end());
+				const bool same = !f.bo_lists.empty() && f.bo_lists.back().size() == entries.size() &&
+				                  std::memcmp(f.bo_lists.back().data(), entries.data(), entries.size() * sizeof(entries[0])) == 0;
+				if (!same) {
+					f.bo_lists.push_back(entries);
+				}
+				c.bos = static_cast<uint32_t>(f.bo_lists.size() - 1);
+				for (size_t k = 0; k < slots.size(); k++) {
+					f.slots.emplace_back(slots[k], m_slot[slots[k]].order);
+					f.dwords += parts[k].second;
+				}
+				ReplayEvent e;
+				e.cs = static_cast<int32_t>(f.cs.size());
+				f.cs.push_back(c);
+				f.events.push_back(e);
 			}
 			res.completed    = true;
 			res.seq          = seq;
@@ -1259,6 +1440,271 @@ private:
 		uint64_t   order = 0; // when it was last submitted
 		RingTarget target;
 	};
+
+	// The replay's helper: a process of its own in this address space, so the stop does not stop it. It runs on system
+	// calls and what RunReplay's caller left in memory: no allocation, no locks, no stdio, nothing of the title's memory.
+	struct ReplayHelper {
+		NativeSubmitter* self;
+		ReplayRun*       run;
+		pid_t            parent;
+	};
+	static pid_t& ReplayParent() {
+		static pid_t parent = 0;
+		return parent;
+	}
+	// The helper dies: the title goes on rather than staying stopped for good.
+	static void ReplayFault(int) {
+		::syscall(SYS_kill, ReplayParent(), SIGCONT);
+		::syscall(SYS_exit_group, 1);
+	}
+	static int ReplayHelperMain(void* arg) {
+		auto* h = static_cast<ReplayHelper*>(arg);
+		for (const int sig: {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) {
+			struct sigaction sa;
+			std::memset(&sa, 0, sizeof(sa));
+			sa.sa_handler = ReplayFault;
+			::sigaction(sig, &sa, nullptr);
+		}
+		::syscall(SYS_kill, h->parent, SIGSTOP);
+		h->self->ReplayBody(*h->run);
+		h->run->over = true;
+		::syscall(SYS_kill, h->parent, SIGCONT);
+		::syscall(SYS_exit_group, 0);
+		return 0;
+	}
+	static uint64_t ReplayNowNs() {
+		struct timespec ts;
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+	}
+	static void ReplaySleepUs(long us) {
+		struct timespec nap = {us / 1000000, (us % 1000000) * 1000};
+		::syscall(SYS_nanosleep, &nap, nullptr);
+	}
+	int ReplayIoctl(unsigned long request, void* arg) const {
+		for (;;) {
+			if (::syscall(SYS_ioctl, m_drm_fd, request, arg) == 0) {
+				return 0;
+			}
+			const int e = errno;
+			if (e != EINTR && e != EAGAIN) {
+				return -e;
+			}
+		}
+	}
+	// 0 signalled, 1 not within `timeout_ns`, or -errno.
+	int ReplayWait(uint64_t seq, uint32_t ip_type, uint32_t ring, uint64_t timeout_ns) const {
+		union drm_amdgpu_wait_cs w;
+		std::memset(&w, 0, sizeof(w));
+		w.in.handle  = seq;
+		w.in.timeout = ReplayNowNs() + timeout_ns;
+		w.in.ip_type = ip_type;
+		w.in.ring    = ring;
+		w.in.ctx_id  = m_ctx;
+		const int r  = ReplayIoctl(DRM_IOCTL_AMDGPU_WAIT_CS, &w);
+		return r != 0 ? r : (w.out.status == 0 ? 0 : 1);
+	}
+	int ReplaySubmit(const drm_amdgpu_cs_chunk_ib* ibs, uint32_t count, const std::vector<drm_amdgpu_bo_list_entry>& bos, uint64_t* seq) const {
+		struct drm_amdgpu_bo_list_in list;
+		std::memset(&list, 0, sizeof(list));
+		list.operation    = ~0u;
+		list.list_handle  = ~0u;
+		list.bo_number    = static_cast<uint32_t>(bos.size());
+		list.bo_info_size = sizeof(bos[0]);
+		list.bo_info_ptr  = reinterpret_cast<uintptr_t>(bos.data());
+		drm_amdgpu_cs_chunk chunks[kReplayMaxIbs + 1];
+		uint64_t            chunk_ptrs[kReplayMaxIbs + 1];
+		std::memset(chunks, 0, sizeof(chunks));
+		for (uint32_t k = 0; k < count; k++) {
+			chunks[k].chunk_id   = AMDGPU_CHUNK_ID_IB;
+			chunks[k].length_dw  = sizeof(ibs[0]) / 4;
+			chunks[k].chunk_data = reinterpret_cast<uintptr_t>(&ibs[k]);
+			chunk_ptrs[k]        = reinterpret_cast<uintptr_t>(&chunks[k]);
+		}
+		chunks[count].chunk_id   = AMDGPU_CHUNK_ID_BO_HANDLES;
+		chunks[count].length_dw  = sizeof(list) / 4;
+		chunks[count].chunk_data = reinterpret_cast<uintptr_t>(&list);
+		chunk_ptrs[count]        = reinterpret_cast<uintptr_t>(&chunks[count]);
+		union drm_amdgpu_cs cs;
+		std::memset(&cs, 0, sizeof(cs));
+		cs.in.ctx_id     = m_ctx;
+		cs.in.num_chunks = count + 1;
+		cs.in.chunks     = reinterpret_cast<uintptr_t>(chunk_ptrs);
+		int r = 0;
+		for (int attempt = 0; attempt <= kCsRetries; attempt++) {
+			r = ReplayIoctl(DRM_IOCTL_AMDGPU_CS, &cs);
+			if (r != -EFAULT) {
+				break;
+			}
+			ReplaySleepUs(500);
+		}
+		*seq = cs.out.handle;
+		return r;
+	}
+	void ReplayBody(ReplayRun& run) {
+		const ReplayFrame& f      = *run.frame;
+		const uint64_t     t_stop = ReplayNowNs();
+		ReplaySleepUs(15000); // every thread of the title has stopped
+		for (const auto& [slot, order]: f.slots) {
+			if (m_slot[slot].order != order) {
+				run.status = kReplaySlotsReused;
+				return;
+			}
+		}
+		// What the title had on amdgpu's rings ends by itself: nothing it waits for is the stopped process's to give.
+		const uint64_t title_until = t_stop + 500000000ull;
+		for (const SlotUse& s: m_slot) {
+			if (s.seq == 0 || Queue(s.target) != nullptr) {
+				continue;
+			}
+			const uint64_t now = ReplayNowNs();
+			if (const int st = ReplayWait(s.seq, s.target.ip_type, s.target.ring, title_until > now ? title_until - now : 0); st != 0) {
+				run.status = kReplayTitleBusy;
+				run.err    = st;
+				return;
+			}
+		}
+		run.title_ns = ReplayNowNs() - t_stop;
+		ReplaySleepUs(5000); // its compute queues' last jobs
+		if (run.restore.ib_bytes != 0) {
+			auto* ib = reinterpret_cast<volatile uint32_t*>(static_cast<uint8_t*>(m_ib_cpu) + (run.restore.va_start - m_ib_va));
+			for (uint32_t k = 0; k < run.word_count; k++) {
+				ib[8u * k + 5u] = *reinterpret_cast<const volatile uint32_t*>(run.words[k]);
+			}
+			__sync_synchronize();
+		}
+		bool labels_moved = false;
+		auto* flag = reinterpret_cast<volatile uint32_t*>(ScratchCpu() + run.flag_offset);
+		auto* done = reinterpret_cast<volatile uint32_t*>(ScratchCpu() + run.done_offset);
+		bool     streams = false;
+		uint32_t first_n = 0;
+		for (const ReplayEvent& e: f.events) {
+			if (e.cs < 0) {
+				streams = true;
+				first_n = e.n;
+				break;
+			}
+		}
+		const uint32_t flag_end = *flag;
+		const uint32_t done_end = *done;
+		const auto&    own_bos  = f.bo_lists.back();
+		bool           stuck    = false;
+		auto           rescue   = [&]() {
+            if (run.rescued || run.rescue.ib_bytes == 0) {
+                return false;
+            }
+            run.rescued  = true;
+            uint64_t seq = 0;
+            return ReplaySubmit(&run.rescue, 1, own_bos, &seq) == 0;
+		};
+		for (uint32_t pass = 0; pass < run.passes && pass < kReplayMaxPasses && !stuck; pass++) {
+			const uint64_t t_reset = ReplayNowNs();
+			if (run.reset.ib_bytes != 0) {
+				uint64_t seq = 0;
+				int      r   = ReplaySubmit(&run.reset, 1, own_bos, &seq);
+				if (r == 0) {
+					r = ReplayWait(seq, run.reset.ip_type, run.reset.ring, 500000000ull);
+				}
+				if (r != 0) {
+					run.status = kReplayResetFailed;
+					run.err    = r;
+					stuck      = r == 1; // it stores and nothing else: the ring does not go on
+					break;
+				}
+				labels_moved = true;
+			}
+			if (streams) {
+				// As before the frame's first part was published: the CP waits for each part where the title's own did.
+				*flag = first_n - 1u;
+				*done = first_n - 1u;
+				__sync_synchronize();
+			}
+			const uint64_t t0       = ReplayNowNs();
+			uint64_t       deadline = t0 + 1000000000ull;
+			uint64_t       last[2]  = {0, 0};
+			bool           failed   = false;
+			run.reset_ns[pass]      = t0 - t_reset;
+			for (const ReplayEvent& e: f.events) {
+				if (e.cs >= 0) {
+					if (failed) {
+						continue;
+					}
+					const ReplayCs& c   = f.cs[static_cast<size_t>(e.cs)];
+					uint64_t        seq = 0;
+					if (const int r = ReplaySubmit(&f.ibs[c.first_ib], c.ibs, f.bo_lists[c.bos], &seq); r != 0) {
+						failed     = true;
+						run.status = kReplaySubmitFailed;
+						run.err    = r;
+						continue;
+					}
+					last[c.ring & 1u] = seq;
+					continue;
+				}
+				// A trampoline is reused only once the CP has left behind the part that used it last.
+				while (e.n > run.tramps && static_cast<int32_t>(*done - (e.n - run.tramps)) < 0) {
+					if (ReplayNowNs() > deadline) {
+						if (!rescue()) {
+							stuck = true;
+							break;
+						}
+						deadline = ReplayNowNs() + 1000000000ull;
+					}
+					ReplaySleepUs(50);
+				}
+				if (stuck) {
+					break;
+				}
+				auto* t = reinterpret_cast<volatile uint32_t*>(ScratchCpu() + run.tramp_offset + 32u * (e.n % run.tramps));
+				for (size_t k = 0; k < e.tramp.size(); k++) {
+					t[k] = e.tramp[k];
+				}
+				__sync_synchronize();
+				*flag = e.n;
+				__sync_synchronize();
+			}
+			run.submit_ns[pass] = ReplayNowNs() - t0;
+			for (uint32_t ring = 0; ring < 2 && !stuck; ring++) {
+				while (last[ring] != 0) {
+					const uint64_t now = ReplayNowNs();
+					const int      st  = ReplayWait(last[ring], AMDGPU_HW_IP_GFX, ring, deadline > now ? deadline - now : 0);
+					if (st == 0) {
+						break;
+					}
+					if (st < 0 || !rescue()) {
+						stuck   = true;
+						run.err = st;
+						break;
+					}
+					deadline = ReplayNowNs() + 1000000000ull;
+				}
+			}
+			if (stuck) {
+				break;
+			}
+			run.pass_ns[pass] = ReplayNowNs() - t0;
+			run.done          = pass + 1;
+			if (failed || run.rescued) {
+				break;
+			}
+		}
+		if (stuck) {
+			run.status = kReplayStuck;
+			return;
+		}
+		// The stream's words and the labels as the title left them.
+		*flag = flag_end;
+		*done = done_end;
+		__sync_synchronize();
+		if (labels_moved && run.restore.ib_bytes != 0) {
+			uint64_t seq = 0;
+			int      r   = ReplaySubmit(&run.restore, 1, own_bos, &seq);
+			if (r == 0) {
+				r = ReplayWait(seq, run.restore.ip_type, run.restore.ring, 500000000ull);
+			}
+			run.restore_err = r;
+		}
+	}
+	ReplayFrame* m_replay = nullptr; // SetReplayCapture
 
 	// A free slot, or one whose submission has finished; failing that the oldest slot of `target`'s
 	// own ring, so a compute ring parked on a WAIT_REG_MEM never holds up the submission that would

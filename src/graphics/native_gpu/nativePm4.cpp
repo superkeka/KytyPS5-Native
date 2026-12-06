@@ -5271,6 +5271,9 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 				}
 			}
 			const bool own_label = decided && plan == LabelOracle::Plan::Native;
+			w.seen  = value;
+			w.unmet = !met && addr != 0;
+			w.own   = own_label;
 			if (!decided) {
 				plan = m_labels->PlanWait(w);
 			}

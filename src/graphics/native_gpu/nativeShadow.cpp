@@ -975,6 +975,13 @@ std::atomic<bool>& DemandedCpShadowCheck() {
 	return wanted;
 }
 
+// Control socket "freeze [N] [nolabels]": one frame's gfx work run again N times with the title stopped
+// (Shadow::FreezeRoundEnd). The low 16 bits are N, bit 16 leaves the labels as the frame left them.
+std::atomic<uint32_t>& DemandedFreeze() {
+	static std::atomic<uint32_t> wanted {0};
+	return wanted;
+}
+
 // "pad play FILE [ELAPSED]": replays a padrec.py recording (evdev events of an 8BitDo in DInput mode,
 // "t type code value" with t in seconds since the game was launched) as player 1's input. ELAPSED is
 // how long the game has already been running, so the recording keeps its timing.
@@ -1093,11 +1100,18 @@ void StartControlSocket() {
 				} else if (std::sscanf(line.c_str(), "wtrap %u", &count) == 1) {
 					CmdTrapDemand(count);
 					std::snprintf(reply, sizeof(reply), "ok trapping command writes for %u flips (KYTY_CMD_TRAP=1)\n", count);
+				} else if (line == "freeze" || line.rfind("freeze ", 0) == 0) {
+					count = 0;
+					std::sscanf(line.c_str(), "freeze %u", &count);
+					count = std::clamp(count != 0 ? count : 20u, 1u, 100u);
+					const bool labels = line.find("nolabels") == std::string::npos;
+					DemandedFreeze().store(count | (labels ? 0u : 0x10000u));
+					std::snprintf(reply, sizeof(reply), "ok the next whole frame runs %u more times with the title stopped (see the log)\n", count);
 				} else if (line == "cpshadow") {
 					DemandedCpShadowCheck().store(true);
 					std::snprintf(reply, sizeof(reply), "ok comparing the CP shadow with the CPU copy when the gfx ring is next idle (cpshadow_N.txt)\n");
 				} else {
-					std::snprintf(reply, sizeof(reply), "unknown command; try: dump [N], crumbs N, cpshadow, pad play FILE [ELAPSED], ping\n");
+					std::snprintf(reply, sizeof(reply), "unknown command; try: dump [N], crumbs N, cpshadow, freeze [N] [nolabels], pad play FILE [ELAPSED], ping\n");
 				}
 				::send(c, reply, std::strlen(reply), MSG_NOSIGNAL);
 				line.clear();
@@ -4097,6 +4111,115 @@ public:
 		std::lock_guard<std::mutex> lock(m_mutex);
 		return m_stream != StreamState::Off && (m_stream_hold || NowSecShadow() - m_stream_head_t > max_s);
 	}
+	// The freeze bench (control socket "freeze [N] [nolabels]"): the gfx jobs of one frame, from the worker's round end
+	// after one flip to the round end after the next, are noted as they go to the kernel (NativeSubmitter::ReplayFrame).
+	// Then the process is stopped and a helper submits the same jobs N more times, each pass timed from its first
+	// submission to its last fence, with nothing else of the title running: no translation, no guest threads, no compute
+	// queues. A pass against the live frame's time tells what the same GPU work costs without the rest of the title.
+	// Before each pass a job of ours puts back what the frame's labels held before their waits (those a GPU write of
+	// the frame meets; "nolabels" leaves them, so no wait of the frame blocks). Guest memory is not touched otherwise.
+	[[nodiscard]] bool FreezeOn() const { return m_freeze_on.load(std::memory_order_relaxed); }
+	// LabelPipeline::Emit: a piece has gone into a gfx ring's batch. `held_wait`: with its held wait left to the GPU.
+	void FreezeNotePiece(const Pm4Segment& seg, bool held_wait) {
+#if KYTY_GEM_BACKING_SUPPORTED
+		std::lock_guard<std::mutex> lock(m_mutex);
+		if (m_freeze_state != FreezeState::Capturing) {
+			return;
+		}
+		auto note_wait = [this](const WaitCond& w) {
+			m_freeze_waits.push_back(w);
+			if (!w.unmet || w.addr == 0) {
+				return;
+			}
+			m_freeze_unmet++;
+			if (m_freeze_reset_addrs.count(w.addr) != 0) {
+				return;
+			}
+			bool writer = w.own;
+			if (const auto it = m_freeze_written.find(w.addr); !writer && it != m_freeze_written.end()) {
+				uint64_t  v = 0;
+				const int c = it->second.Covers(w.addr, w.wide, &v, w.mask);
+				writer      = (c == 1 && w.Met(v)) || it->second.SignalMeets(w);
+			}
+			if (!writer) {
+				m_freeze_left++; // met from outside the frame's gfx work (a compute queue, the CPU): it stays met
+				return;
+			}
+			m_freeze_reset_addrs.insert(w.addr);
+			m_freeze_resets.push_back(w);
+		};
+		if (held_wait) {
+			note_wait(seg.wait);
+		}
+		for (const WaitCond& w: seg.gpu_waits) {
+			note_wait(w);
+		}
+		for (const LabelWrite& w: seg.writes) {
+			if (w.gpu && w.span_dw <= 2) {
+				m_freeze_written[w.addr] = w;
+			}
+		}
+#else
+		(void)seg;
+		(void)held_wait;
+#endif
+	}
+	// LabelPipeline::Work, at the end of a round, with everything it translated submitted. `flip`: a flip has gone into a
+	// batch since the last call; `quiet`: no piece is held back and no stream chain is open.
+	void FreezeRoundEnd(bool flip, bool quiet) {
+#if KYTY_GEM_BACKING_SUPPORTED
+		std::lock_guard<std::mutex> lock(m_mutex);
+		if (m_freeze_state == FreezeState::Idle) {
+			const uint32_t want = DemandedFreeze().exchange(0);
+			if (want == 0) {
+				return;
+			}
+			if (m_submitter == nullptr || !m_submitter->Async() || m_disabled || m_stopping.load(std::memory_order_acquire)) {
+				std::fprintf(stderr, "native freeze: the native path is not running\n");
+				return;
+			}
+			m_freeze_passes = std::clamp(want & 0xffffu, 1u, NativeSubmitter::kReplayMaxPasses);
+			m_freeze_labels = (want & 0x10000u) == 0;
+			m_freeze_tries  = 0;
+			m_freeze_state  = FreezeState::Armed;
+			m_freeze_on.store(true, std::memory_order_relaxed);
+			return;
+		}
+		if (m_freeze_state == FreezeState::Armed) {
+			if (flip && quiet) {
+				m_freeze_frame = {};
+				m_freeze_resets.clear();
+				m_freeze_reset_addrs.clear();
+				m_freeze_written.clear();
+				m_freeze_waits.clear();
+				m_freeze_unmet  = 0;
+				m_freeze_left   = 0;
+				m_freeze_rounds = 0;
+				m_freeze_t0     = NowSecShadow();
+				m_submitter->SetReplayCapture(&m_freeze_frame);
+				m_freeze_state = FreezeState::Capturing;
+			}
+			return;
+		}
+		m_freeze_rounds++;
+		if (!flip) {
+			if (m_freeze_rounds > 4000 || m_freeze_frame.events.size() > 8192) {
+				FreezeRetryLocked("no flip came");
+			}
+			return;
+		}
+		m_submitter->SetReplayCapture(nullptr);
+		if (!quiet) {
+			FreezeRetryLocked("work was held back at the flip");
+			return;
+		}
+		FreezeRunLocked();
+#else
+		(void)flip;
+		(void)quiet;
+#endif
+	}
+
 	void EndOpenStream() {
 #if KYTY_GEM_BACKING_SUPPORTED
 		std::lock_guard<std::mutex> lock(m_mutex);
@@ -5622,6 +5745,7 @@ private:
 		__sync_synchronize();
 		*reinterpret_cast<volatile uint32_t*>(m_submitter->ScratchCpu() + kStreamFlagOffset) = n;
 		__sync_synchronize();
+		m_submitter->NoteReplayPublish(n, t);
 		if (va == 0) {
 			m_watch_stream_open.store(false, std::memory_order_release);
 		}
@@ -7337,6 +7461,169 @@ private:
 	std::atomic<double>   m_cp_check_t {0.0};
 	std::string           m_cp_check_path;
 	Pm4Translator::CpShadowCheck m_cp_check_last;
+#if KYTY_GEM_BACKING_SUPPORTED
+	// The freeze bench (FreezeRoundEnd).
+	enum class FreezeState { Idle, Armed, Capturing };
+	void FreezeRetryLocked(const char* why) {
+		m_submitter->SetReplayCapture(nullptr);
+		if (++m_freeze_tries >= 40) {
+			std::fprintf(stderr, "native freeze: given up after %u frames (the last: %s)\n", m_freeze_tries, why);
+			m_freeze_state = FreezeState::Idle;
+			m_freeze_on.store(false, std::memory_order_relaxed);
+			return;
+		}
+		m_freeze_state = FreezeState::Armed;
+	}
+	// RELEASE_MEM, end of pipe, 32 bits of data to memory and no interrupt, with the label write-backs, or as a full
+	// flush (the barrier's form).
+	static void FreezeStore(std::vector<uint32_t>& ib, uint64_t addr, uint32_t value, bool compute, bool flush) {
+		ib.push_back((3u << 30u) | (6u << 16u) | (0x49u << 8u) | (compute ? 2u : 0u));
+		ib.push_back(flush ? 0x14u | (5u << 8u) | (1u << 12u) | (1u << 13u) | (1u << 14u) | (1u << 15u) | (1u << 20u) | (1u << 21u)
+		                   : 0x28u | (5u << 8u) | (1u << 12u) | (1u << 21u));
+		ib.push_back(1u << 29u);
+		ib.push_back(static_cast<uint32_t>(addr));
+		ib.push_back(static_cast<uint32_t>(addr >> 32u));
+		ib.push_back(value);
+		ib.push_back(0u);
+		ib.push_back(0u);
+	}
+	void FreezeRunLocked() {
+		NativeSubmitter::ReplayFrame& f = m_freeze_frame;
+		const double                  span_ms = (NowSecShadow() - m_freeze_t0) * 1e3;
+		// A frame the helper can run: it starts with a CS, and its stream parts are numbered one after another.
+		bool     ok    = !f.cs.empty() && !f.events.empty() && f.events.front().cs >= 0 && m_stream == StreamState::Off;
+		uint32_t tramp = 0, last_n = 0;
+		for (const auto& e: f.events) {
+			if (e.cs < 0) {
+				ok     = ok && (tramp == 0 || e.n == last_n + 1u);
+				last_n = e.n;
+				tramp++;
+			}
+		}
+		if (!ok) {
+			FreezeRetryLocked("a frame that does not start at a job of its own");
+			return;
+		}
+		NativeSubmitter::ReplayRun run;
+		std::vector<uint64_t>      words; // each 32-bit word of the labels a pass puts back, in the jobs' order
+		run.frame        = &f;
+		run.passes       = m_freeze_passes;
+		run.flag_offset  = kStreamFlagOffset;
+		run.done_offset  = kStreamDoneOffset;
+		run.tramp_offset = kStreamTrampOffset;
+		run.tramps       = kStreamTramps;
+		if (m_freeze_labels && !m_freeze_resets.empty()) {
+			// Before each pass: what each label held before its first wait. If a pass does not end: what the frame's last
+			// write left there (or anything its wait takes), stored from a compute ring so that the gfx ring's wait sees it.
+			std::vector<uint32_t> reset, rescue;
+			for (const WaitCond& w: m_freeze_resets) {
+				const bool last = &w == &m_freeze_resets.back();
+				FreezeStore(reset, w.addr, static_cast<uint32_t>(w.seen), false, last && !w.wide);
+				words.push_back(w.addr);
+				if (w.wide) {
+					FreezeStore(reset, w.addr + 4u, static_cast<uint32_t>(w.seen >> 32u), false, last);
+					words.push_back(w.addr + 4u);
+				}
+				const auto     it  = m_freeze_written.find(w.addr);
+				const bool     own = it != m_freeze_written.end() && it->second.known && it->second.wide == w.wide;
+				const uint64_t end = own ? it->second.value : SatisfyingValue(w, w.seen);
+				FreezeStore(rescue, w.addr, static_cast<uint32_t>(end), true, last && !w.wide);
+				if (w.wide) {
+					FreezeStore(rescue, w.addr + 4u, static_cast<uint32_t>(end >> 32u), true, last);
+				}
+			}
+			EmitCpShadowOff(reset); // as every gfx job ends
+			while ((reset.size() & 7u) != 0) {
+				reset.push_back(0xffff1000u);
+			}
+			NativeSubmitter::RingTarget compute;
+			compute.ip_type = AMDGPU_HW_IP_COMPUTE;
+			run.reset       = m_submitter->WriteReplayIb(reset, f, SlotTarget(0));
+			run.rescue      = m_submitter->WriteReplayIb(rescue, f, compute);
+			run.restore     = m_submitter->WriteReplayIb(reset, f, SlotTarget(0)); // the helper fills in the values
+			run.words       = words.data();
+			run.word_count  = static_cast<uint32_t>(words.size());
+			if (run.reset.ib_bytes == 0 || run.rescue.ib_bytes == 0 || run.restore.ib_bytes == 0) {
+				FreezeRetryLocked("no free IB slot for the label jobs");
+				return;
+			}
+		}
+		std::fprintf(stderr,
+		             "native freeze: a frame of %zu jobs and %u stream parts (%.0f kdw, %zu IB slots, %u trampolines) submitted over %.1f ms; "
+		             "%zu GPU waits, %u not met when translated; %zu labels put back before a pass%s, %u left as they are (no gfx writer in the frame)\n",
+		             f.cs.size(), f.parts, static_cast<double>(f.dwords) / 1e3, f.slots.size(), tramp, span_ms, m_freeze_waits.size(),
+		             m_freeze_unmet, m_freeze_resets.size(), m_freeze_labels ? "" : " (not put back: nolabels)", m_freeze_left);
+		std::fflush(stderr);
+		const double t0  = NowSecShadow();
+		const bool   ran = m_submitter->RunReplay(run);
+		const double stopped_ms = (NowSecShadow() - t0) * 1e3;
+		static const char* const kWhy[] = {"done",
+		                                   "an IB slot of the frame was reused before the title stood still",
+		                                   "the title's own jobs did not end",
+		                                   "the job that puts the labels back failed",
+		                                   "a job of the frame was refused",
+		                                   "a pass did not end",
+		                                   "no helper process"};
+		const int32_t status = run.status;
+		const int32_t err = run.err;
+		std::fprintf(stderr, "native freeze: %s%s%s: %u of %u passes, the title stopped for %.0f ms (its own jobs ended %.1f ms in)%s%s\n",
+		             kWhy[status >= 0 && status <= 6 ? status : 0], err != 0 ? ", " : "", err < 0 ? std::strerror(-err) : (err > 0 ? "timed out" : ""),
+		             static_cast<uint32_t>(run.done), run.passes, stopped_ms, static_cast<double>(run.title_ns) / 1e6,
+		             run.rescued ? "; A PASS DID NOT END BY ITSELF: values the labels' waits take were stored from a compute ring" : "",
+		             run.restore_err != 0 ? "; THE LABELS WERE NOT PUT BACK as the title's run left them" : "");
+		const uint32_t done = run.done;
+		if (done != 0) {
+			std::string         line;
+			std::vector<double> ms;
+			double              submit = 0.0, labels = 0.0;
+			for (uint32_t i = 0; i < done; i++) {
+				char one[32];
+				std::snprintf(one, sizeof(one), " %.2f", static_cast<double>(run.pass_ns[i]) / 1e6);
+				line += one;
+				ms.push_back(static_cast<double>(run.pass_ns[i]) / 1e6);
+				submit += static_cast<double>(run.submit_ns[i]) / 1e6;
+				labels += static_cast<double>(run.reset_ns[i]) / 1e6;
+			}
+			std::sort(ms.begin(), ms.end());
+			std::fprintf(stderr, "native freeze: passes, ms:%s\n", line.c_str());
+			std::fprintf(stderr,
+			             "native freeze: a pass takes %.2f ms (median; %.2f to %.2f), of which the submissions go out in %.2f ms; "
+			             "the labels' job before it %.2f ms; frame taken at %.3f s (flips.csv t_s)\n",
+			             ms[ms.size() / 2], ms.front(), ms.back(), submit / done, labels / done, t0);
+		}
+		std::fflush(stderr);
+		m_freeze_state = FreezeState::Idle;
+		m_freeze_on.store(false, std::memory_order_relaxed);
+		if (!ran) {
+			return;
+		}
+		if (status == NativeSubmitter::kReplayStuck) {
+			// The gfx ring holds the frame's jobs again, parked: their waits are what a stop has to release.
+			{
+				std::lock_guard<std::mutex> l(m_exit_mutex);
+				m_exit_waits.push_back(ExitWaits {0, static_cast<uint64_t>(TrackerValue(0) + 0x10000000u), m_freeze_waits});
+			}
+			OnGpuFailureLocked("frame replay", 0);
+		} else if (status == NativeSubmitter::kReplaySlotsReused || status == NativeSubmitter::kReplayTitleBusy) {
+			m_freeze_on.store(true, std::memory_order_relaxed);
+			FreezeRetryLocked(kWhy[status]);
+		}
+	}
+	FreezeState                              m_freeze_state  = FreezeState::Idle;
+	uint32_t                                 m_freeze_passes = 0;
+	bool                                     m_freeze_labels = true;
+	uint32_t                                 m_freeze_tries  = 0;
+	uint32_t                                 m_freeze_rounds = 0;
+	uint32_t                                 m_freeze_unmet  = 0;
+	uint32_t                                 m_freeze_left   = 0;
+	double                                   m_freeze_t0     = 0.0;
+	NativeSubmitter::ReplayFrame             m_freeze_frame;
+	std::vector<WaitCond>                    m_freeze_resets; // the first unmet wait on each label a pass puts back
+	std::unordered_set<uint64_t>             m_freeze_reset_addrs;
+	std::unordered_map<uint64_t, LabelWrite> m_freeze_written; // the frame's GPU label writes so far
+	std::vector<WaitCond>                    m_freeze_waits;
+#endif
+	std::atomic<bool> m_freeze_on {false}; // the freeze bench is armed or capturing
 	// The stream counter and its trampolines, in the scratch page past the samples and tracker slots.
 	static constexpr uint32_t kStreamFlagOffset  = 2048;
 	static constexpr uint32_t kStreamDoneOffset  = 2052; // the last chunk the CP has entered
@@ -8332,6 +8619,13 @@ private:
 				m_batch++;
 				m_last_cs.store(Shadow::Instance().TakeLastSeq(), std::memory_order_release);
 			}
+			// The freeze bench cuts its frame here, where a flip's batch has gone.
+			if (Shadow::Instance().FreezeOn() || DemandedFreeze().load(std::memory_order_relaxed) != 0) {
+				const bool quiet = m_held == 0 && !m_rewind_rest && !Shadow::Instance().StreamActive();
+				Shadow::Instance().FreezeRoundEnd(std::exchange(m_freeze_flip, false), quiet);
+			} else {
+				m_freeze_flip = false;
+			}
 			// CP shadowing's check of S against the copy, where every translated piece is on the GPU.
 			if (Shadow::Instance().CpShadowCheckDue()) {
 				bool quiet = m_held == 0;
@@ -9104,6 +9398,24 @@ private:
 		}
 	}
 
+	// libSceAgc's flip among the packets a buffer leaves to Kyty's command processor: a NOP whose first body dword is
+	// one of its flip tags.
+	static bool TailFlips(const std::vector<uint32_t>& tail) {
+		for (size_t dw = 0; dw + 1 < tail.size();) {
+			const uint32_t header = tail[dw];
+			if ((header >> 30u) != 3u) {
+				dw++;
+				continue;
+			}
+			const uint32_t tag = tail[dw + 1];
+			if (((header >> 8u) & 0xffu) == 0x10u && (tag == 0x68750777u || tag == 0x68750778u || tag == 0x68750781u)) {
+				return true;
+			}
+			dw += ((header >> 16u) & 0x3fffu) + 2u;
+		}
+		return false;
+	}
+
 	void Emit(uint32_t queue, Piece& p, Release how) {
 		if (p.seg.held) {
 			m_held--;
@@ -9121,7 +9433,12 @@ private:
 		uint32_t           packet  = ~0u;
 		const bool         relayed = Shadow::Instance().IrqEvent() != 0 && Shadow::Instance().IrqRelayed(slot);
 		m_relay.clear();
+		// The frame ends where a buffer with a flip does: a flip at the GPU's end of pipe, the flip's own interrupt (its
+		// context id carries bit 27), or the title's flip marker left to Kyty's command processor.
+		m_freeze_flip = m_freeze_flip || (p.done != nullptr && TailFlips(p.done->tail));
 		for (auto& point: p.seg.points) {
+			m_freeze_flip = m_freeze_flip || point.kind == TrackerPoint::Kind::Flip ||
+			                (point.kind == TrackerPoint::Kind::Interrupt && (point.ctx & 0x08000000u) != 0 && !IsGuestComputeQueue(queue));
 			if (point.dw != packet) { // points sharing a packet share its number
 				packet         = point.dw;
 				p.ib[point.dw] = static_cast<uint32_t>(++m_seq);
@@ -9199,6 +9516,9 @@ private:
 				m_appended = true;
 				if (audit && !m_audit_recs.empty()) {
 					Audit().Waits(m_audit_recs); // after the append: a batch it flushed is not their job
+				}
+				if (Shadow::GfxSlot(slot) && Shadow::Instance().FreezeOn()) {
+					Shadow::Instance().FreezeNotePiece(p.seg, p.seg.held && how == Release::Native);
 				}
 				// The waits the GPU now has, for a stop: the held wait when it stays, then the segment's own.
 				std::vector<WaitCond> waits;
@@ -9629,6 +9949,7 @@ private:
 	bool                                    m_wake        = false; // the tracker moved; recheck held labels
 	uint64_t                                m_seq         = 0;
 	bool                                    m_appended    = false;
+	bool                                    m_freeze_flip = false; // a flip has gone into a batch (Shadow::FreezeRoundEnd)
 	std::unordered_map<uint64_t, RingWrite> m_ring; // label -> the latest write emitted into the ring
 	size_t                                  m_ring_sweep_at = 16384; // m_ring size that triggers its next sweep
 	uint64_t                                m_batch = 1; // the batch being appended to (RingWrite::batch)
