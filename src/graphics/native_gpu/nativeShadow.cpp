@@ -1459,6 +1459,7 @@ struct Host {
 	std::function<uint64_t()>                    reference_clock;
 	std::function<void(int, int, int, int64_t)> flip; // ShadowSetFlipHost
 	std::function<uint64_t()>                    eop_flip_order; // ShadowSetEopFlipOrderHost
+	std::function<bool(uint32_t)>                flip_ahead; // ShadowSetFlipAheadHost
 };
 Host& HostCallbacks() {
 	static Host host;
@@ -2541,6 +2542,18 @@ public:
 			return false;
 		}
 		return false;
+	}
+
+	// ShadowDisplayPlainCarried.
+	int DisplayPlainCarried(uint64_t label, uint32_t ctx, uint64_t* plain) const {
+		for (const auto& slot: m_display_copies) {
+			if (slot.source.load(std::memory_order_acquire) == 0 || slot.label.load(std::memory_order_acquire) != label) {
+				continue;
+			}
+			*plain = slot.plain.load(std::memory_order_relaxed);
+			return ctx != 0 && m_flip_copied[ctx & 0xffu].load(std::memory_order_acquire) == ctx ? 1 : -1;
+		}
+		return 0;
 	}
 
 	bool CopyDisplayNow(uint32_t index) {
@@ -8701,6 +8714,7 @@ private:
 				m_batch++;
 				m_last_cs.store(Shadow::Instance().TakeLastSeq(), std::memory_order_release);
 			}
+			FlipsAhead();
 			// The freeze bench cuts its frame here, where a flip's batch has gone.
 			if (Shadow::Instance().FreezeOn() || DemandedFreeze().load(std::memory_order_relaxed) != 0) {
 				const bool quiet = m_held == 0 && !m_rewind_rest && !Shadow::Instance().StreamActive();
@@ -8978,6 +8992,23 @@ private:
 			m_last_cs.store(Shadow::Instance().TakeLastSeq(), std::memory_order_release);
 			m_appended = false;
 		}
+		FlipsAhead();
+	}
+
+	// A flip's release has gone to the GPU and the frame it ends has nothing left to queue (its chain is ended): the
+	// host queues the flip's own GPU passes now, before this thread queues the next buffer, so they run right behind
+	// the frame as the display's flip follows the frame's end of pipe on the console. Queued at the release's
+	// interrupt instead, they would wait behind whatever of the next frame is on the ring by then.
+	void FlipsAhead() {
+		if (m_flip_ahead.empty() || Shadow::Instance().StreamActive()) {
+			return;
+		}
+		if (const auto& ahead = HostCallbacks().flip_ahead; ahead) {
+			for (const uint32_t ctx: m_flip_ahead) {
+				(void)ahead(ctx);
+			}
+		}
+		m_flip_ahead.clear();
 	}
 
 	// A graphics buffer goes to the GPU in chunks as each is translated, instead of after the whole of it:
@@ -9082,6 +9113,15 @@ private:
 			// its last pieces go into it first, which ends it.
 			if (Shadow::Instance().StreamActive()) {
 				PumpAndFlush();
+				// A chain that held a flip's release ends here, not inside StreamBegin, so that the flip's passes go
+				// between the two buffers (FlipsAhead).
+				if (!m_flip_ahead.empty() && Shadow::Instance().StreamActive()) {
+					Shadow::Instance().StreamFinal();
+					Shadow::Instance().FlushBatch();
+					m_batch++;
+					m_last_cs.store(Shadow::Instance().TakeLastSeq(), std::memory_order_release);
+					FlipsAhead();
+				}
 			}
 			Shadow::Instance().StreamBegin();
 		}
@@ -9521,8 +9561,12 @@ private:
 		// context id carries bit 27), or the title's flip marker left to Kyty's command processor.
 		m_freeze_flip = m_freeze_flip || (p.done != nullptr && TailFlips(p.done->tail));
 		for (auto& point: p.seg.points) {
-			m_freeze_flip = m_freeze_flip || point.kind == TrackerPoint::Kind::Flip ||
-			                (point.kind == TrackerPoint::Kind::Interrupt && (point.ctx & 0x08000000u) != 0 && !IsGuestComputeQueue(queue));
+			const bool flip_irq = point.kind == TrackerPoint::Kind::Interrupt && (point.ctx & 0x08000000u) != 0 &&
+			                      !IsGuestComputeQueue(queue);
+			m_freeze_flip = m_freeze_flip || point.kind == TrackerPoint::Kind::Flip || flip_irq;
+			if (flip_irq) {
+				m_flip_ahead.push_back(point.ctx); // FlipsAhead, once this piece is on the GPU
+			}
 			if (point.dw != packet) { // points sharing a packet share its number
 				packet         = point.dw;
 				p.ib[point.dw] = static_cast<uint32_t>(++m_seq);
@@ -10037,6 +10081,7 @@ private:
 	uint64_t                                m_seq         = 0;
 	bool                                    m_appended    = false;
 	bool                                    m_freeze_flip = false; // a flip has gone into a batch (Shadow::FreezeRoundEnd)
+	std::vector<uint32_t>                   m_flip_ahead;          // the flip releases put into a batch (FlipsAhead)
 	double                                  m_job_avail   = 0.0;   // Job::avail of the buffer being translated
 	std::unordered_map<uint64_t, RingWrite> m_ring; // label -> the latest write emitted into the ring
 	size_t                                  m_ring_sweep_at = 16384; // m_ring size that triggers its next sweep
@@ -10079,6 +10124,14 @@ void ShadowSetFlipHost(std::function<void(int, int, int, int64_t)> flip) {
 
 void ShadowSetEopFlipOrderHost(std::function<uint64_t()> order) {
 	HostCallbacks().eop_flip_order = std::move(order);
+}
+
+void ShadowSetFlipAheadHost(std::function<bool(uint32_t)> ahead) {
+	HostCallbacks().flip_ahead = std::move(ahead);
+}
+
+int ShadowDisplayPlainCarried(uint64_t label, uint32_t ctx, uint64_t* plain) {
+	return DisplayCopyMode() != 0 ? Shadow::Instance().DisplayPlainCarried(label, ctx, plain) : 0;
 }
 
 void ShadowSetHost(std::function<void(int, uint32_t)> interrupt, std::function<uint64_t()> reference_clock) {

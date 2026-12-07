@@ -277,8 +277,17 @@ public:
 	bool Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t flip_arg, FlipRequestSource source,
 	             uint64_t& request_id, size_t capacity = VIDEO_OUT_FLIP_QUEUE_CAPACITY);
 	void Cancel(VideoOutConfig& cfg);
-	void Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer);
+	// False: the frame was prepared ahead (PrepareAhead), nothing went into `buffer` and Complete may follow at once.
+	bool Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer);
 	void Complete(uint64_t request_id);
+	// GPU thread, native rendering. The frame of the reserved EOP flip with interrupt context `ctx` is copied now,
+	// when the command buffer that ends in its release has just been queued to the GPU and nothing of the title's
+	// behind it: the copy then runs right after that frame's own work, and not behind whatever was queued by the
+	// time the interrupt arrives. The flip itself goes on as before (TakeEopFlip, Prepare, Complete, Flip).
+	// True when the copy went into `buffer`; DrawAhead follows the buffer's submission.
+	bool PrepareAhead(uint32_t ctx, Graphics::CommandBuffer& buffer);
+	// The swapchain image of the frame PrepareAhead copied last, when its flip shows that frame alone.
+	void DrawAhead();
 	// `on_gpu_thread`: the caller is the GPU thread, which alone moves CPU flips into m_requests, so
 	// a port full of CPU flips with nothing in m_requests can never drain there.
 	// `timeout_us`: 0 waits until a slot frees; otherwise false when the port did not drain in time.
@@ -355,6 +364,8 @@ private:
 		RequestState                state;
 		Graphics::Presenter::Frame* frame;
 		bool                        premultiplied_alpha;
+		// PrepareAhead copied `frame` while the request was still reserved: the surface it read.
+		uint64_t ahead_source;
 		// EOP flip reserved by SubmitEopFlip: the order in which its end-of-pipe release ran (its
 		// interrupt arrived and queued the preparation); 0 while it has not run.
 		uint64_t eop_order;
@@ -414,6 +425,8 @@ private:
 		int             index;
 	};
 	Graphics::DirectPresenter* m_direct = nullptr;
+	// GPU thread only: the frame PrepareAhead copied, for DrawAhead.
+	Graphics::Presenter::Frame* m_ahead_draw = nullptr;
 	// Every PresentPixmap until its IdleNotify: which buffer the display holds for it.
 	std::unordered_map<uint64_t, DirectToken> m_direct_tokens;
 	// Direct requests from SubmitFlipFromGpu, whose caller still calls Complete.
@@ -1534,13 +1547,15 @@ void FlipQueue::Cancel(VideoOutConfig& cfg) {
 	cfg.last_shown_direct          = false;
 }
 
-void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
+bool FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	if (LogFlips()) {
 		std::fprintf(stderr, "flip [%.2f] %" PRIu64 ": prepare\n", FlipLogMs(), request_id);
 	}
-	VideoOutConfig* cfg        = nullptr;
-	uint64_t        generation = 0;
-	int             index      = 0;
+	VideoOutConfig*             cfg          = nullptr;
+	uint64_t                    generation   = 0;
+	int                         index        = 0;
+	Graphics::Presenter::Frame* ahead        = nullptr; // copied by PrepareAhead
+	uint64_t                    ahead_source = 0;
 	{
 		Common::LockGuard lock(m_mutex);
 		// A GPU request is already in m_requests: reserved just before by SubmitFlipFromGpu, or by
@@ -1552,7 +1567,7 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 			auto pending = std::find_if(m_cpu_requests.begin(), m_cpu_requests.end(),
 			                            [request_id](const auto& r) { return r.id == request_id; });
 			if (pending == m_cpu_requests.end()) {
-				return; // Cancelled before recording; Complete releases it.
+				return true; // Cancelled before recording; Complete releases it.
 			}
 			// In request order: an EOP flip reserved when its command buffer was written may already
 			// wait there, and a flip submitted before it must not be shown after it.
@@ -1563,7 +1578,7 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		}
 		// Shown directly (TryDirect): nothing to record.
 		if (request->direct) {
-			return;
+			return true;
 		}
 		if (request->state != RequestState::Reserved) {
 			EXIT("cannot prepare video-out request id=%" PRIu64 "\n", request_id);
@@ -1572,6 +1587,8 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		cfg            = request->cfg;
 		generation     = request->generation;
 		index          = request->index;
+		ahead          = request->frame;
+		ahead_source   = request->ahead_source;
 	}
 
 	bool                special = IsSpecialBufferIndex(index);
@@ -1607,16 +1624,18 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		if (request != m_requests.end()) {
 			m_cancelled_requests.splice(m_cancelled_requests.end(), m_requests, request);
 		}
-		return;
+		return true;
 	}
-	Graphics::Presenter::Frame* frame = nullptr;
+	Graphics::Presenter::Frame* frame = ahead;
 	if (special) {
 		frame = &m_presenter.PrepareBlankFrame(m_width, m_height,
 		                                       index == VIDEO_OUT_BUFFER_INDEX_BLACK, &buffer);
 	} else {
 		// Native rendering: the buffer's plain copy, which a pass on the GPU fills for this flip (the pass may run
 		// now and be waited for, so not under the port's lock).
-		if (uint64_t plain = 0; Graphics::NativeGpu::ShadowDisplayPlain(reinterpret_cast<uint64_t>(&cfg->labels[static_cast<size_t>(index)]),
+		if (ahead != nullptr) {
+			source_info.data.address = ahead_source;
+		} else if (uint64_t plain = 0; Graphics::NativeGpu::ShadowDisplayPlain(reinterpret_cast<uint64_t>(&cfg->labels[static_cast<size_t>(index)]),
 		                                                                EopFlipContext(request_id), &plain)) {
 			source_info.data.address = plain;
 		}
@@ -1630,14 +1649,16 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		                                  [&](uint64_t addr, uint64_t bytes) {
 			                                  return m_presenter.Renderer().DownloadMemoryForDebug(addr, bytes);
 		                                  });
-		if (Graphics::NativeGpu::ShadowShowsNativeFrames()) {
-			// In primary mode Kyty never rendered this surface, so its cached copies are stale and
-			// must not be written back over the native result.
-			(void)m_presenter.Renderer().InvalidateMemory(source_info.data.address, source_info.data.size,
-			                                              Graphics::NativeGpu::PrimaryRendering());
-		}
 		const auto prepare_t0 = std::chrono::steady_clock::now();
-		frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset);
+		if (ahead == nullptr) {
+			if (Graphics::NativeGpu::ShadowShowsNativeFrames()) {
+				// In primary mode Kyty never rendered this surface, so its cached copies are stale and
+				// must not be written back over the native result.
+				(void)m_presenter.Renderer().InvalidateMemory(source_info.data.address, source_info.data.size,
+				                                              Graphics::NativeGpu::PrimaryRendering());
+			}
+			frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset);
+		}
 		Graphics::NativeGpu::ShadowFlipStats(
 		    std::chrono::duration<double>(std::chrono::steady_clock::now() - prepare_t0).count());
 		if (headset) {
@@ -1654,6 +1675,98 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	}
 	prepared->frame               = frame;
 	prepared->premultiplied_alpha = premultiplied_alpha;
+	return ahead == nullptr;
+}
+
+bool FlipQueue::PrepareAhead(uint32_t ctx, Graphics::CommandBuffer& buffer) {
+	m_ahead_draw = nullptr;
+	// A direct flip has no copy; it goes to the display from its interrupt.
+	if ((ctx & 0x0fffff00u) != VIDEO_OUT_EOP_FLIP_CONTEXT || m_direct != nullptr ||
+	    !Graphics::NativeGpu::ShadowShowsNativeFrames()) {
+		return false;
+	}
+	uint64_t        request_id = 0;
+	VideoOutConfig* cfg        = nullptr;
+	uint64_t        generation = 0;
+	int             index      = 0;
+	bool            alone      = false; // the flip shows this frame and nothing else
+	{
+		Common::LockGuard lock(m_mutex);
+		const auto request = std::find_if(m_requests.begin(), m_requests.end(), [ctx](const auto& r) {
+			return r.source == FlipRequestSource::GpuEop && r.state == RequestState::Reserved && r.eop_order == 0 &&
+			       r.frame == nullptr && !r.direct && EopFlipContext(r.id) == (ctx & 0x0fffffffu);
+		});
+		if (request == m_requests.end() || IsSpecialBufferIndex(request->index)) {
+			return false;
+		}
+		request_id = request->id;
+		cfg        = request->cfg;
+		generation = request->generation;
+		index      = request->index;
+		alone      = request->group == request->id;
+	}
+	Graphics::ImageInfo source_info;
+	uint64_t            video_out_format    = 0;
+	bool                premultiplied_alpha = false;
+	{
+		Common::LockGuard lock(cfg->mutex);
+		if (cfg->generation != generation || cfg->bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN || !cfg->buffers[index].Occupied()) {
+			return false; // Prepare deals with it
+		}
+		const auto& surface = cfg->buffers[index];
+		const auto& group   = cfg->groups[surface.group_index];
+		source_info         = group.ImageInfo(surface);
+		video_out_format    = group.attribute.pixel_format;
+		premultiplied_alpha = (group.attribute.option & VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_ALPHA_PREMULTIPLIED) != 0;
+		alone = alone && cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN && cfg->master == nullptr && cfg->slave_count == 0 &&
+		        !g_headset_mirror.load(std::memory_order_relaxed);
+	}
+	// The copy is only right ahead of the frame when the GPU makes it: the plain copy's pass in the same command
+	// buffer, and the surface read in place.
+	const uint64_t label   = reinterpret_cast<uint64_t>(&cfg->labels[static_cast<size_t>(index)]);
+	uint64_t       plain   = 0;
+	const int      carried = Graphics::NativeGpu::ShadowDisplayPlainCarried(label, EopFlipContext(request_id), &plain);
+	if (carried < 0) {
+		return false;
+	}
+	if (carried > 0) {
+		source_info.data.address = plain;
+	}
+	if (!m_presenter.SourceOnGpu(source_info)) {
+		return false;
+	}
+	if (carried > 0) {
+		(void)Graphics::NativeGpu::ShadowDisplayPlain(label, EopFlipContext(request_id), &plain); // as Prepare takes it
+	}
+	(void)m_presenter.Renderer().InvalidateMemory(source_info.data.address, source_info.data.size,
+	                                              Graphics::NativeGpu::PrimaryRendering());
+	auto* frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, false);
+
+	Common::LockGuard lock(m_mutex);
+	const auto        by_id = [request_id](const auto& r) { return r.id == request_id; };
+	auto              prepared = std::find_if(m_requests.begin(), m_requests.end(), by_id);
+	const bool        live     = prepared != m_requests.end();
+	if (!live) {
+		// Cancelled meanwhile: Complete retires it with the frame, as one cancelled while Prepare recorded.
+		prepared = std::find_if(m_cancelled_requests.begin(), m_cancelled_requests.end(), by_id);
+		if (prepared == m_cancelled_requests.end()) {
+			m_presenter.Discard(*frame);
+			return true;
+		}
+	}
+	prepared->frame               = frame;
+	prepared->premultiplied_alpha = premultiplied_alpha;
+	prepared->ahead_source        = source_info.data.address;
+	if (live && alone) {
+		m_ahead_draw = frame;
+	}
+	return true;
+}
+
+void FlipQueue::DrawAhead() {
+	if (auto* frame = std::exchange(m_ahead_draw, nullptr); frame != nullptr) {
+		m_presenter.RenderAhead(*frame);
+	}
 }
 
 void FlipQueue::Complete(uint64_t request_id) {
@@ -3068,13 +3181,25 @@ int VideoOutDriver::SubmitFlipFromGpu(Graphics::CommandBuffer& buffer, int handl
 	if (m_impl->GetFlipQueue().TryDirect(request_id, true)) {
 		return OK;
 	}
-	m_impl->GetFlipQueue().Prepare(request_id, buffer);
+	(void)m_impl->GetFlipQueue().Prepare(request_id, buffer);
 
 	return OK;
 }
 
-void VideoOutDriver::PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& buffer) {
-	m_impl->GetFlipQueue().Prepare(request_id, buffer);
+bool VideoOutDriver::PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& buffer) {
+	return m_impl->GetFlipQueue().Prepare(request_id, buffer);
+}
+
+bool VideoOutDriver::PrepareFlipAhead(uint32_t ctx, Graphics::CommandBuffer& buffer) {
+	return m_impl->GetFlipQueue().PrepareAhead(ctx, buffer);
+}
+
+void VideoOutDriver::DrawFlipAhead() {
+	m_impl->GetFlipQueue().DrawAhead();
+}
+
+bool VideoOutDriver::EopFlipAhead(uint32_t ctx) {
+	return m_impl->Renderer().GetGpu().SubmitEopFlipAhead(ctx);
 }
 
 void VideoOutDriver::CompleteFlip(uint64_t request_id) {

@@ -72,6 +72,10 @@ void ShadowSetFlipHost(std::function<void(int handle, int index, int flip_mode, 
 // The EOP flip order (VideoOutDriver::EopFlipOrder: how many SetFlip releases have run), which the tracker puts into
 // WaitUntilSafeForRendering's padding before Kyty's command processor runs it, from the tracker thread.
 void ShadowSetEopFlipOrderHost(std::function<uint64_t()> order);
+// From the pipeline's worker, once the buffer that ends in the release of the EOP flip with interrupt context `ctx` is
+// on the GPU and before anything else is queued: the host queues that flip's own GPU passes (the copy of its frame),
+// which then run right behind the frame. Returns when they are queued.
+void ShadowSetFlipAheadHost(std::function<bool(uint32_t ctx)> ahead);
 
 // Guest memory rendered natively, as pieces of exported GPU buffers (dma-buf fd, buffer size, offset,
 // length), so Kyty's presenter can copy a surface on the GPU instead of reading it on the CPU. False
@@ -119,6 +123,10 @@ void ShadowRemoveDisplayCopy(uint64_t label);
 // (a title may register one buffer under several indices, with different formats: the label tells them apart). The
 // copy pass goes before the RELEASE_MEM that raises that context, whatever label it writes.
 void ShadowNoteFlipContext(uint32_t ctx, uint64_t label);
+// ShadowDisplayPlain's answer without running or taking anything, for a flip whose frame is copied ahead of its
+// release: 1 when the flip's command buffer carried the copy pass (`*plain`: the plain buffer), 0 when the buffer has
+// no plain copy and is presented as it is, -1 when the pass would have to run as a job of its own.
+int ShadowDisplayPlainCarried(uint64_t label, uint32_t ctx, uint64_t* plain);
 // A flip of the video-out buffer with flip label `label`, whose request has interrupt context `ctx`: true, with the
 // plain buffer to present. The flip's command buffer carried the copy pass, or (a flip submitted from the CPU has no
 // packet to put it in front of) the pass runs now as a job of its own and is waited for.

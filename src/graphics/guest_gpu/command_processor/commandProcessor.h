@@ -103,6 +103,8 @@ public:
 	void EopFlip(int handle, int index, int flip_mode, int64_t flip_arg);
 	// GuestGpu::SubmitEopFlipRequest on the GPU thread: the recording of a flip reserved earlier.
 	void EopFlipRequest(uint64_t request_id);
+	// The presenter's passes of the reserved EOP flip `ctx`, ahead of its interrupt (GuestGpu::SubmitEopFlipAhead).
+	void EopFlipAhead(uint32_t ctx);
 	void DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y, uint32_t thread_group_z,
 	                    uint32_t mode);
 	void DispatchIndirect(uint64_t args_addr, uint32_t mode);

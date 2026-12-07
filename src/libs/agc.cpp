@@ -101,6 +101,8 @@ void Initialize() {
 	// The GPU order of the flip releases so far, for the WaitUntilSafeForRendering pads of a native
 	// command buffer's CPU tail (the flips whose release ran before the wait hold its buffer).
 	NativeGpu::ShadowSetEopFlipOrderHost([] { return g_renderer->GetVideoOut().EopFlipOrder(); });
+	// The copy of an EOP flip's frame is queued when its command buffer went to the GPU, not at its interrupt.
+	NativeGpu::ShadowSetFlipAheadHost([](uint32_t ctx) { return g_renderer->GetVideoOut().EopFlipAhead(ctx); });
 	// Native driver module startup reserves its DMEM before the guest can allocate it.
 	EXIT_IF(Gen5Driver::Initialize() != OK);
 	ShaderInit();

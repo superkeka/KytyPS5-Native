@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <deque>
 #include <memory>
@@ -183,6 +184,31 @@ bool GuestGpu::SubmitEopFlipRequest(uint64_t request_id) {
 	m_submission_count++;
 	m_work_available.Signal();
 	return true;
+}
+
+bool GuestGpu::SubmitEopFlipAhead(uint32_t ctx) {
+	if (IsGpuThread()) {
+		return false; // the pipeline runs on this thread: nothing is queued behind the flip's buffer yet anyway
+	}
+	// In arrival order with the end-of-pipe flips, ahead of everything else queued.
+	Submission submission;
+	submission.type            = SubmissionType::EopFlip;
+	submission.queue_id        = 0;
+	submission.flip_ahead_ctx  = ctx;
+	submission.flip_ahead_done = std::make_shared<std::binary_semaphore>(0);
+	const auto done            = submission.flip_ahead_done;
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		if (!m_accepting || m_drained) {
+			return false;
+		}
+		InsertAfterEopFlips(m_queues[0], std::move(submission));
+		m_submission_count++;
+		m_work_available.Signal();
+	}
+	// The GPU thread takes it within its current slice. A wait without end could hang the pipeline's worker on a
+	// GPU thread that waits for the pipeline.
+	return done->try_acquire_for(std::chrono::milliseconds(8));
 }
 
 void GuestGpu::InsertAfterEopFlips(std::deque<Submission>& queue, Submission&& submission) {
@@ -683,7 +709,10 @@ bool GuestGpu::Process(Submission& submission) {
 			break;
 		}
 		case SubmissionType::EopFlip: {
-			if (submission.flip_request_id != 0) {
+			if (submission.flip_ahead_ctx != 0) {
+				cp.EopFlipAhead(submission.flip_ahead_ctx);
+				submission.flip_ahead_done->release();
+			} else if (submission.flip_request_id != 0) {
 				cp.EopFlipRequest(submission.flip_request_id);
 			} else {
 				cp.EopFlip(submission.eop_flip[0], submission.eop_flip[1], submission.eop_flip[2],
@@ -1308,15 +1337,27 @@ void CommandProcessor::EopFlipRequest(uint64_t request_id) {
 	m_renderer.GetOcclusionQueries().Publish();
 
 	auto& command = CurrentBuffer();
-	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
+	if (!m_renderer.GetVideoOut().PrepareFlip(request_id, command)) {
+		// Its frame was copied ahead (EopFlipAhead): a submission now would only queue behind the next frame.
+		m_renderer.GetVideoOut().CompleteFlip(request_id);
+		return;
+	}
 	GetScheduler().DeferPriorityOperation(
 	    [&renderer = m_renderer, request_id] { renderer.GetVideoOut().CompleteFlip(request_id); });
 	GetScheduler().Flush();
 }
 
+void CommandProcessor::EopFlipAhead(uint32_t ctx) {
+	auto& video_out = m_renderer.GetVideoOut();
+	if (video_out.PrepareFlipAhead(ctx, CurrentBuffer())) {
+		GetScheduler().Flush();
+		video_out.DrawFlipAhead();
+	}
+}
+
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	auto& command = CurrentBuffer();
-	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
+	(void)m_renderer.GetVideoOut().PrepareFlip(request_id, command);
 	GetScheduler().DeferPriorityOperation(
 	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
 	GetScheduler().Flush();

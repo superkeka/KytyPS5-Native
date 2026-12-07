@@ -48,6 +48,11 @@ public:
 	// (VideoOutDriver::EopFlip) has just arrived. False when the GPU is shutting down: the flip is
 	// dropped (never shown).
 	bool SubmitEopFlipRequest(uint64_t request_id);
+	// Native rendering, from the pipeline's worker (VideoOutDriver::EopFlipAhead): the presenter's passes of
+	// the reserved EOP flip with interrupt context `ctx` are recorded and submitted on the GPU thread, ahead of
+	// queued submissions, and the caller waits for that. False when the GPU thread did not get to it within a
+	// few milliseconds (the passes are then queued whenever it does) or no longer takes work.
+	bool SubmitEopFlipAhead(uint32_t ctx);
 	// Host work that records into Kyty's current command buffer on the GPU thread, like a CPU flip's
 	// preparation (it does not wait behind the native pipeline): `record` runs there and returns a
 	// result, and `after` gets that result once the command buffer has completed. Used by VideoOut to
@@ -84,6 +89,8 @@ private:
 		uint64_t                  flip_watermark   = UINT64_MAX;  // NextFlipRequestId() at submission
 		uint64_t                  blocked_since_ms = 0;           // first time Process left it unfinished
 		bool                      blocked_logged   = false;
+		uint32_t                  flip_ahead_ctx   = 0;           // EopFlip: the passes of this flip, ahead of it
+		std::shared_ptr<std::binary_semaphore> flip_ahead_done;   // released when they are submitted
 		std::function<void*(CommandBuffer&)> host_record;  // HostTask
 		std::function<void(void*)>           host_after;   // HostTask
 	};
