@@ -428,6 +428,15 @@ struct Presenter::Impl {
 		return a.main == nullptr || !a.main->busy || a.main->serial != a.main_serial;
 	}
 	void RenderAhead(Frame& frame);
+	// A frame whose swapchain image is still to be drawn ahead.
+	struct Wanted {
+		Frame*   frame  = nullptr;
+		uint64_t serial = 0;
+	};
+	// Draws the images of the frames in `wanted`, oldest first, for as long as an image can be had without
+	// waiting: a title that queues flips deeper than the images that can be held gets them as images come free,
+	// and never a later flip's image before an earlier one's.
+	void DrawWanted();
 	// Draws the layers (`main` in place of the main one's frame) into the swapchain's current image.
 	uint64_t Draw(Frame* main, bool overlay_wanted, bool again);
 
@@ -438,7 +447,8 @@ struct Presenter::Impl {
 	FramePool             frames;
 	Common::Mutex         present_mutex;
 	std::array<Layer, 2>  layers {};
-	std::deque<Ahead>     ahead; // oldest first
+	std::deque<Ahead>     ahead; // oldest first; every frame in it is shown before those in `wanted`
+	std::deque<Wanted>    wanted; // oldest first
 	std::atomic<uint64_t> presented_overlay_revision {0};
 	// Direct flips completed as FLIP since the last Vulkan present.
 	std::atomic<uint32_t> direct_streak {0};
@@ -1237,14 +1247,26 @@ void Presenter::Impl::Present() {
 		if (swapchain.ImageCount() == 0) {
 			return;
 		}
+		// Flips are shown in order: a frame still waiting for its image when it is shown takes with it those
+		// queued before it, and whatever was drawn ahead then belongs to flips that are never shown.
+		if (const auto mine = std::find_if(wanted.begin(), wanted.end(),
+		                                   [&](const Wanted& w) { return SameFrame(layers[0].frame, w.frame, w.serial); });
+		    mine != wanted.end()) {
+			wanted.erase(wanted.begin(), mine + 1);
+			for (auto& a: ahead) {
+				a.main = nullptr;
+			}
+		}
 		// An image drawn ahead for exactly these layers goes to the display as it is. Otherwise the layers are
 		// drawn now: into the image drawn ahead for this frame (the overlay changed since), into one whose flip
-		// is gone, into the oldest when no further image may be acquired, else into a new one.
+		// is gone, into a new one if there is one to have at once, else into the image of the latest frame drawn
+		// ahead, which waits for another. With nothing drawn ahead the new image is waited for.
 		auto       held  = std::find_if(ahead.begin(), ahead.end(),
 		                                [&](const Ahead& a) { return Shows(a, overlay_wanted, overlay_visual); });
 		const bool drawn = held != ahead.end();
+		bool       taken = false; // acquired below
 		if (drawn) {
-			// Flips are shown in order: what was drawn ahead before this one is never shown.
+			// What was drawn ahead before this one is never shown.
 			for (auto it = ahead.begin(); it != held; ++it) {
 				it->main = nullptr;
 			}
@@ -1255,15 +1277,27 @@ void Presenter::Impl::Present() {
 			if (held == ahead.end()) {
 				held = std::find_if(ahead.begin(), ahead.end(), Stale);
 			}
-			if (held == ahead.end() && ahead.size() >= kAheadImages) {
-				held = ahead.begin();
+			if (held == ahead.end() && !ahead.empty()) {
+				const auto status = [&] {
+					ScopedTimer acquire_time(Counter::PresentAcquireNs);
+					return swapchain.AcquireNextImage(present_scheduler, false);
+				}();
+				if (status == Swapchain::Status::Success) {
+					taken = true;
+				} else if (status == Swapchain::Status::NotReady) {
+					held = ahead.end() - 1;
+					wanted.push_front({held->main, held->main_serial});
+				} else {
+					RecoverSwapchain(status);
+					continue;
+				}
 			}
 		}
 		const bool again = held != ahead.end();
 		if (again) {
 			swapchain.Select(held->slot);
 			ahead.erase(held);
-		} else {
+		} else if (!taken) {
 			const auto status = [&] {
 				ScopedTimer acquire_time(Counter::PresentAcquireNs);
 				return swapchain.AcquireNextImage(present_scheduler);
@@ -1289,6 +1323,7 @@ void Presenter::Impl::Present() {
 
 		presented_overlay_revision.store(overlay_visual.revision, std::memory_order_release);
 		window.loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
+		DrawWanted();
 		return;
 	}
 	LOGF("Vulkan presentation retry exhausted; dropping frame\n");
@@ -1311,39 +1346,52 @@ uint64_t Presenter::Impl::Draw(Frame* main, bool overlay_wanted, bool again) {
 // queued with that copy, behind the frame's own work, and not at the vblank behind whatever the title queued since.
 // Present hands the image over at the flip's vblank. Nothing is acquired that could block.
 void Presenter::Impl::RenderAhead(Frame& frame) {
-	const auto visual = GetSystemOverlayVisualState();
-	// An animating overlay is drawn at its vblank; a direct flip, a resize and a colour space change go the
-	// whole way through Present.
-	if (direct != nullptr || visual.active || frame.blank || !swapchain.Exists() || swapchain.ImageCount() == 0 ||
-	    swapchain.HdrChanges((frame.source_flags & 4u) != 0) || swapchain.NeedsResize()) {
-		return;
-	}
-	const auto stale = std::find_if(ahead.begin(), ahead.end(), Stale);
-	const bool again = stale != ahead.end();
-	if (again) {
-		swapchain.Select(stale->slot);
-		ahead.erase(stale);
-	} else {
-		if (ahead.size() >= kAheadImages) {
+	wanted.push_back({&frame, frame.serial});
+	DrawWanted();
+}
+
+void Presenter::Impl::DrawWanted() {
+	while (!wanted.empty()) {
+		Frame& frame = *wanted.front().frame;
+		if (!frame.busy || frame.serial != wanted.front().serial) {
+			wanted.pop_front(); // its flip is gone
+			continue;
+		}
+		const auto visual = GetSystemOverlayVisualState();
+		// An animating overlay is drawn at its vblank; a direct flip, a resize and a colour space change go the
+		// whole way through Present.
+		if (direct != nullptr || visual.active || frame.blank || !swapchain.Exists() || swapchain.ImageCount() == 0 ||
+		    swapchain.HdrChanges((frame.source_flags & 4u) != 0) || swapchain.NeedsResize()) {
 			return;
 		}
-		const auto status = swapchain.AcquireNextImage(present_scheduler, false);
-		if (status == Swapchain::Status::NotReady) {
-			return;
+		const auto stale = std::find_if(ahead.begin(), ahead.end(), Stale);
+		const bool again = stale != ahead.end();
+		if (again) {
+			swapchain.Select(stale->slot);
+			ahead.erase(stale);
+		} else {
+			if (ahead.size() >= kAheadImages) {
+				return;
+			}
+			const auto status = swapchain.AcquireNextImage(present_scheduler, false);
+			if (status == Swapchain::Status::NotReady) {
+				return;
+			}
+			if (status != Swapchain::Status::Success) {
+				RecoverSwapchain(status);
+				return;
+			}
 		}
-		if (status != Swapchain::Status::Success) {
-			RecoverSwapchain(status);
-			return;
+		const bool overlay_wanted = PerformanceOverlayEnabled();
+		const auto tick           = Draw(&frame, overlay_wanted, again);
+		frame.present_tick        = tick;
+		if (layers[1].frame != nullptr) {
+			layers[1].frame->present_tick = tick;
 		}
+		ahead.push_back({swapchain.Current(), &frame, frame.serial, layers[1],
+		                 layers[1].frame != nullptr ? layers[1].frame->serial : 0, overlay_wanted, visual.revision});
+		wanted.pop_front();
 	}
-	const bool overlay_wanted = PerformanceOverlayEnabled();
-	const auto tick           = Draw(&frame, overlay_wanted, again);
-	frame.present_tick        = tick;
-	if (layers[1].frame != nullptr) {
-		layers[1].frame->present_tick = tick;
-	}
-	ahead.push_back({swapchain.Current(), &frame, frame.serial, layers[1],
-	                 layers[1].frame != nullptr ? layers[1].frame->serial : 0, overlay_wanted, visual.revision});
 }
 
 void Presenter::RenderAhead(Frame& frame) {
