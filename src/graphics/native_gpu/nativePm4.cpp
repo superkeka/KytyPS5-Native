@@ -3131,7 +3131,7 @@ void Pm4Translator::EmitPreambleState(std::vector<uint32_t>& ib, const RegFile& 
 	// processes draw on this ring between our submissions and leave theirs behind.
 	// KYTY_NATIVE_GPU_CP_STATE: mask of what is replayed, 1 index type, 2 NUM_INSTANCES, 4 INDEX_BASE and
 	// INDEX_BUFFER_SIZE once the title has sent them, 0x10 also libSceAgc's start values of those two
-	// (base 0, size 0xFFFFFFFF), 8 SET_BASE (0 leaves it to the title). 0x10 is off by default: Dead Cells
+	// (base 0, size 0xFFFFFFFF), 8 the SET_BASEs (0 leaves them to the title). 0x10 is off by default: Dead Cells
 	// never binds an index buffer (it draws with DRAW_INDEX_2), and with base 0 / size 0xFFFFFFFF at the
 	// start of every IB the gfx ring hung at its level load in 4 of 6 runs (0 of 7 without).
 	static const uint32_t cp_state = [] {
@@ -3157,6 +3157,13 @@ void Pm4Translator::EmitPreambleState(std::vector<uint32_t>& ib, const RegFile& 
 		ib.push_back(1u);
 		ib.push_back(static_cast<uint32_t>(cp.draw_base));
 		ib.push_back(static_cast<uint32_t>(cp.draw_base >> 32u));
+		// The dispatch base is a second one, set by its own shader type.
+		if (cp.dispatch_set) {
+			ib.push_back(Pkt3(IT_SET_BASE, 3, true));
+			ib.push_back(1u);
+			ib.push_back(static_cast<uint32_t>(cp.dispatch_base));
+			ib.push_back(static_cast<uint32_t>(cp.dispatch_base >> 32u));
+		}
 	}
 }
 
@@ -4404,29 +4411,23 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			stats.pfp_syncs_emitted++;
 		}
 	};
-	// Pm4CpDrawState::dispatch_base: the PS5's CP keeps the indirect draw base apart from the gfx ring's dispatch base,
-	// picked by SET_BASE's shader type, and the BC-250's keeps one. A title's compute SET_BASE between its graphics
-	// one and its indirect draws moved those draws onto the dispatch arguments: counts in the billions, a draw that
-	// never ends. So each indirect draw, and a gfx-ring DISPATCH_INDIRECT once the title has set a compute base, gets
-	// its own base put back right before it. KYTY_NATIVE_GPU_TYPED_BASES=0 leaves the title's SET_BASE as the only one.
-	static const bool typed_bases = [] {
-		const char* e = std::getenv("KYTY_NATIVE_GPU_TYPED_BASES");
-		return e == nullptr || e[0] != '0';
-	}();
-	auto set_typed_base = [&](bool compute) {
-		const uint64_t base = compute ? cp.dispatch_base : cp.draw_base;
-		if (!typed_bases || m_compute_ring || (compute ? !cp.dispatch_set : base == 0)) {
+	// Pm4CpDrawState::dispatch_base: the CP keeps the indirect draw base apart from the gfx ring's dispatch base, each
+	// set by a SET_BASE of its shader type, so a title's SET_BASEs and the indirect draws and dispatches after them run
+	// as written, and a job's preamble puts both bases back (EmitPreambleState). The multi draws, which no probe covers,
+	// still get the draw base right before them.
+	auto set_draw_base = [&]() {
+		if (m_compute_ring || cp.draw_base == 0) {
 			return;
 		}
-		body.push_back(Pkt3(IT_SET_BASE, 3, compute));
+		body.push_back(Pkt3(IT_SET_BASE, 3, false));
 		body.push_back(1u);
-		body.push_back(static_cast<uint32_t>(base));
-		body.push_back(static_cast<uint32_t>(base >> 32u));
+		body.push_back(static_cast<uint32_t>(cp.draw_base));
+		body.push_back(static_cast<uint32_t>(cp.draw_base >> 32u));
 		stats.set_base_typed++;
 	};
 	// The argument base a draw (or a gfx-ring dispatch) reads, for logs and references.
 	auto args_base = [&](bool compute) -> uint64_t {
-		if (!typed_bases || m_compute_ring) {
+		if (m_compute_ring) {
 			return log_set_base;
 		}
 		if (compute) {
@@ -6944,7 +6945,6 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 					stats.draws_skipped++;
 				} else {
 					pfp_sync_me();
-					set_typed_base(false);
 					pass_on(dw, size, body_before, segs_before, in_place);
 				}
 				stats.draws++;
@@ -6967,7 +6967,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 					stats.draws_skipped++;
 				} else {
 					pfp_sync_me();
-					set_typed_base(false);
+					set_draw_base();
 					body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
 				}
 				stats.draws++;
@@ -7037,7 +7037,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 				log_set_base = static_cast<uint64_t>(bptr[1]) | (static_cast<uint64_t>(bptr[2] & 0xffffu) << 32u);
 				if (!m_compute_ring && (bptr[0] & 0xfu) == 1u) {
 					const uint64_t base = static_cast<uint64_t>(bptr[1]) | (static_cast<uint64_t>(bptr[2]) << 32u);
-					if (typed_bases && (dcb[dw] & 2u) != 0) {
+					if ((dcb[dw] & 2u) != 0) {
 						cp.dispatch_base = base;
 						cp.dispatch_set  = true;
 					} else {
@@ -7080,7 +7080,6 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 						body.push_back(bptr[2]);
 						add_ref(args, kMetadataSpan, false);
 					} else {
-						set_typed_base(true);
 						body.insert(body.end(), dcb.begin() + dw, dcb.begin() + dw + size);
 					}
 				}

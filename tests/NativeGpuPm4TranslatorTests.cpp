@@ -754,8 +754,8 @@ void TestIndirectDraws() {
 	Check(Count(pkts, 0x25u) == 1 && Count(pkts, 0x8Eu) == 0, "indirect draw kept, LOD statistics dropped");
 }
 
-// The PS5's CP keeps the indirect draw base and the gfx ring's dispatch base apart (SET_BASE's shader type); the
-// BC-250's keeps one. Each indirect consumer gets its own base back right before it.
+// The CP keeps the indirect draw base and the gfx ring's dispatch base apart (SET_BASE's shader type): the title's
+// SET_BASEs, indirect draws and dispatches run as written, nothing is added between them.
 void TestTypedIndirectBases() {
 	Pm4Translator         t;
 	std::vector<uint32_t> dcb;
@@ -763,27 +763,41 @@ void TestTypedIndirectBases() {
 	Append(dcb, 0x11u /* IT_SET_BASE */, {1u, 0x30000000u, 0x2u}, true);  // dispatch arguments at 0x2_3000_0000
 	Append(dcb, 0x16u /* IT_DISPATCH_INDIRECT */, {0x40u, 0x41u}, false);
 	Append(dcb, 0x25u /* IT_DRAW_INDEX_INDIRECT */, {0x80u, 0u, 0u, 0u}, false);
+	Append(dcb, 0x24u /* IT_DRAW_INDIRECT */, {0xc0u, 0u, 0u, 2u}, false);
 	auto r = t.Translate(dcb);
-	Check(r.ok && r.stats.set_base == 2 && r.stats.set_base_typed == 2, "typed bases: both consumers get their base");
+	Check(r.ok && r.stats.set_base == 2 && r.stats.set_base_typed == 0 && r.stats.draws == 2, "typed bases: no SET_BASE added");
 	const auto pkts = Decode(r.ib);
 	std::vector<const Packet*> seq;
 	for (const auto& p: pkts) {
-		if (p.op == 0x11u || p.op == 0x16u || p.op == 0x25u) {
+		if (p.op == 0x11u || p.op == 0x16u || p.op == 0x25u || p.op == 0x24u) {
 			seq.push_back(&p);
 		}
 	}
 	const auto base_of = [](const Packet* p) { return static_cast<uint64_t>(p->body[1]) | (static_cast<uint64_t>(p->body[2]) << 32u); };
-	Check(seq.size() == 6 && seq[2]->op == 0x11u && seq[2]->compute && base_of(seq[2]) == 0x230000000ull && seq[3]->op == 0x16u,
-	      "the dispatch reads the compute base");
-	Check(seq.size() == 6 && seq[4]->op == 0x11u && !seq[4]->compute && base_of(seq[4]) == 0x210000000ull && seq[5]->op == 0x25u,
-	      "the draw after a compute SET_BASE reads the graphics base again");
-	// A draw with only a graphics base, and a dispatch before any compute base: as written.
+	Check(seq.size() == 5 && seq[0]->op == 0x11u && !seq[0]->compute && base_of(seq[0]) == 0x210000000ull && seq[1]->op == 0x11u &&
+	          seq[1]->compute && base_of(seq[1]) == 0x230000000ull,
+	      "the title's two bases as written, each with its shader type");
+	Check(seq.size() == 5 && seq[2]->op == 0x16u && seq[3]->op == 0x25u && seq[4]->op == 0x24u,
+	      "the dispatch and the draws follow with nothing between them");
+	// A multi draw still gets the draw base right before it.
 	Pm4Translator         u;
-	std::vector<uint32_t> plain;
-	Append(plain, 0x11u /* IT_SET_BASE */, {1u, 0x10000000u, 0x2u}, false);
-	Append(plain, 0x16u /* IT_DISPATCH_INDIRECT */, {0x40u, 0x41u}, false);
-	auto ru = u.Translate(plain);
-	Check(ru.ok && ru.stats.set_base_typed == 0 && Count(Decode(ru.ib), 0x11u) == 1, "no compute base yet: the dispatch keeps the title's");
+	std::vector<uint32_t> multi;
+	Append(multi, 0x11u /* IT_SET_BASE */, {1u, 0x10000000u, 0x2u}, false);
+	Append(multi, 0x11u /* IT_SET_BASE */, {1u, 0x30000000u, 0x2u}, true);
+	Append(multi, 0x2cu /* IT_DRAW_INDIRECT_MULTI */, {0x40u, 0u, 0u, 0u, 1u, 0u, 0u, 16u, 2u}, false);
+	auto ru = u.Translate(multi);
+	const auto mp = Decode(ru.ib);
+	const Packet* last_base = nullptr;
+	for (const auto& p: mp) {
+		if (p.op == 0x11u) {
+			last_base = &p;
+		} else if (p.op == 0x2cu) {
+			break;
+		}
+	}
+	Check(ru.ok && ru.stats.set_base_typed == 1 && Count(mp, 0x11u) == 3 && last_base != nullptr && !last_base->compute &&
+	          base_of(last_base) == 0x210000000ull,
+	      "a multi indirect draw gets the draw base before it");
 }
 
 void TestIndirectMultiDraws() {
