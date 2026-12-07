@@ -4537,6 +4537,76 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		uint32_t strip    = 0;
 	};
 	std::vector<LabelRelease> label_releases;
+	// A release whose added write-backs would all come off again runs as the title wrote it, from the title's buffer,
+	// instead of as a copy that differs for a while: the wait that takes them off is looked up ahead (waited_ahead).
+	// `wait_dw` is that wait; one that turns out not to take them off (the GPU does not run it, another write decides
+	// it) gets them back right behind it, as a flush of its own (late_write_backs). Holds the releases whose wait
+	// is still ahead.
+	struct LabelAhead {
+		size_t   write   = 0; // its entry in local_writes
+		uint32_t wait_dw = 0;
+		uint32_t event   = 0; // the title's event dword
+	};
+	std::vector<LabelAhead> labels_ahead;
+	// The wait of this buffer, among the few packets after dword `from`, that the label write `lw` (not yet in
+	// local_writes) will decide as met on the GPU; 0 when there is none, or when it cannot be told from here: a
+	// wait whose address is not read here, or a packet in between that may write the label.
+	auto waited_ahead = [&](uint32_t from, const LabelWrite& lw) -> uint32_t {
+		constexpr uint32_t kPackets = 16;
+		uint32_t           i        = from;
+		for (uint32_t p = 0; p < kPackets && i < dcb.size(); p++) {
+			const uint32_t h = dcb[i];
+			const uint32_t n = (h >> 30u) == 3u ? PacketSizeDw(h) : 0u;
+			if (n == 0 || i + n > dcb.size()) {
+				return 0;
+			}
+			const uint32_t  o = (h >> 8u) & 0xffu;
+			const uint32_t* b = dcb.data() + i + 1;
+			const uint32_t  c = n - 1u;
+			switch (o) {
+				case IT_WAIT_REG_MEM:
+				case IT_WAIT_REG_MEM_64: {
+					const bool wide = o == IT_WAIT_REG_MEM_64;
+					if (c < (wide ? 8u : 6u) || (b[0] & 0x10u) == 0 || (wide && WaitFlipPadFollows(dcb, static_cast<size_t>(i) + n))) {
+						return 0;
+					}
+					const uint64_t addr = (static_cast<uint64_t>(b[1]) & (wide ? ~0x7ull : ~0x3ull)) | (static_cast<uint64_t>(b[2] & 0x3ffffu) << 32u);
+					const uint64_t ref  = wide ? b[3] | (static_cast<uint64_t>(b[4]) << 32u) : b[3];
+					const uint64_t mask = wide ? b[5] | (static_cast<uint64_t>(b[6]) << 32u) : b[4];
+					if (addr == 0) {
+						return 0;
+					}
+					uint64_t  v       = 0;
+					const int covered = lw.Covers(addr, wide, &v, mask);
+					if (covered != 0) {
+						return covered == 1 && WaitCond {addr, ref, mask, b[0] & 0x7u, wide, false}.Met(v) ? i : 0u;
+					}
+					break;
+				}
+				case IT_RELEASE_MEM: {
+					const uint64_t dst = c >= 7 ? static_cast<uint64_t>(b[2]) | (static_cast<uint64_t>(b[3]) << 32u) : 0;
+					if (dst == 0 || (dst < lw.addr + 8u && lw.addr < dst + 8u)) {
+						return 0;
+					}
+					break;
+				}
+				case IT_NOP:
+					if (((h >> 2u) & 0x3fu) != R_ZERO || (c >= 1 && IsFlipMarker(b[0]))) {
+						return 0;
+					}
+					break;
+				case IT_ATOMIC_MEM:
+				case IT_WRITE_DATA:
+				case IT_MEM_SEMAPHORE:
+				case IT_COPY_DATA:
+				case IT_GET_LOD_STATS:
+				case IT_COND_EXEC: return 0;
+				default: break;
+			}
+			i += n;
+		}
+		return 0;
+	};
 	// The label's note_write follows, as local_writes' next entry.
 	auto emit_label = [&](uint64_t addr, uint32_t value, uint32_t guest_event) {
 		const uint32_t event = LabelEventCntl(guest_event);
@@ -4624,6 +4694,18 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			segs.back().points.push_back(std::move(p));
 		}
 		queued_points.clear();
+	};
+	// The write-backs of the releases left as written whose wait, now behind, did not take them off.
+	auto late_write_backs = [&](uint32_t at) {
+		std::erase_if(labels_ahead, [&](const LabelAhead& a) {
+			if (a.wait_dw >= at) {
+				return false;
+			}
+			EmitRelease32(body, m_tracker_va + 8, 0u, m_compute_ring, LabelEventCntl(a.event));
+			seg_effects = true;
+			stats.label_wb_late++;
+			return true;
+		});
 	};
 	// Ends the current segment with its End point; a first segment that does nothing is dropped (the
 	// next segment's preamble holds its register writes).
@@ -5376,6 +5458,8 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 						stats.label_wb_stripped++;
 					}
 				}
+				const size_t as_written = std::erase_if(labels_ahead, [&](const LabelAhead& a) { return a.write == decider; });
+				stats.label_wb_stripped += static_cast<uint32_t>(as_written);
 			}
 			// SetAudit: a wait the GPU runs, or a barrier, with the index of the first point after it (flush_points
 			// has run for a GPU wait). A held one is the next segment's `wait`.
@@ -5491,6 +5575,9 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			if (m_draw_log) {
 				r.flip_marks.emplace_back(dcb[dw + 7u] & 0x0fffffffu, static_cast<uint32_t>(r.draw_log.size()));
 			}
+		}
+		if (!labels_ahead.empty()) {
+			late_write_backs(dw);
 		}
 		const size_t   body_before = body.size();
 		const size_t   segs_before = segs.size();
@@ -5804,9 +5891,18 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 						if (whole) {
 							const size_t   ev    = body.size() - size + 1u;
 							const uint32_t event = body[ev] | (LabelWriteBack() ? kGcrGlmWb | kGcrGl2Wb : 0u);
-							body[ev]             = event;
-							if (const uint32_t strip = StrippableWriteBack(bptr[0], event); strip != 0u) {
-								label_releases.push_back({local_writes.size(), ev, strip});
+							const uint32_t strip = StrippableWriteBack(bptr[0], event);
+							uint32_t       ahead = 0;
+							if (strip != 0u && (event & ~strip) == body[ev] && !cond.active && m_native_waits) {
+								ahead = waited_ahead(dw + size, LabelWrite {dst, sel == 1 ? (value & 0xffffffffull) : value, true, true, sel == 2});
+							}
+							if (ahead != 0u) {
+								labels_ahead.push_back({local_writes.size(), ahead, bptr[0]});
+							} else {
+								body[ev] = event;
+								if (strip != 0u) {
+									label_releases.push_back({local_writes.size(), ev, strip});
+								}
 							}
 						}
 						mirror_store(dst, std::span<const uint32_t>(bptr + 4, sel), false);
@@ -7456,6 +7552,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 
 		dw += size;
 	}
+	late_write_backs(static_cast<uint32_t>(dcb.size()));
 	if (cond.active && (!cond_clean() || dw != cond.end || !cond_close())) {
 		cond_detail(!cond_clean() ? kCondLeftStream : dw != cond.end ? kCondPastBuffer : cond.why, dw);
 		return fail(IT_COND_EXEC, cond.dw, RefuseWhy::CondExecForm); // the range runs past the buffer

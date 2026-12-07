@@ -206,6 +206,7 @@ struct Pm4TranslateStats {
 	uint32_t interrupts_gpu    = 0; // and those the GPU raises where they run (SetGuestInterruptsOnGpu)
 	uint32_t waits_native      = 0; // native labels: guest waits passed through (an earlier GPU write satisfies them)
 	uint32_t label_wb_stripped = 0; // label releases whose added write-backs a wait of the same buffer took off
+	uint32_t label_wb_late     = 0; // releases left as written whose wait did not take the write-backs off: sent behind it
 	uint32_t waits_split       = 0; // native labels: guest waits the IB is cut at (no known writer yet)
 	uint32_t dma_data          = 0; // IT_DMA_DATA memory/immediate -> memory passed through
 	uint32_t cp_dma_idle       = 0; // zero-byte DMA_DATA with CP_SYNC before a job end after a DMA without one

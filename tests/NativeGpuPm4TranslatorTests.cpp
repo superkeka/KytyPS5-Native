@@ -2907,6 +2907,72 @@ void TestLabelWriteBackOnlyForCpu() {
 	Check(rb < pkts.size() && (pkts[rb].body[0] & wb) == wb, "the label nobody here waits on keeps the write-backs");
 }
 
+// The title's own release whose label the same buffer waits on stays as the title wrote it from the start: the wait
+// that takes the added write-backs off again is found ahead, so the packet is never a copy that differs.
+void TestWaitedLabelAsWritten() {
+	if (const char* v = std::getenv("KYTY_NATIVE_GPU_LABEL_WB"); v != nullptr && v[0] != '\0') {
+		return;
+	}
+	static uint32_t sync  = 0;
+	static uint32_t done  = 0;
+	static uint32_t unmet = 0;
+	const uint64_t  a     = reinterpret_cast<uint64_t>(&sync);
+	const uint64_t  b     = reinterpret_cast<uint64_t>(&done);
+	const uint64_t  c     = reinterpret_cast<uint64_t>(&unmet);
+	constexpr uint32_t wb = (1u << 12u) | (1u << 21u);
+	const auto event_of   = [&](const std::vector<Packet>& pkts, uint64_t addr, uint32_t nth = 0) {
+		for (const auto& p: pkts) {
+			if (p.op == 0x49u && p.body[2] == static_cast<uint32_t>(addr) && p.body[3] == static_cast<uint32_t>(addr >> 32u) && nth-- == 0) {
+				return p.body[0];
+			}
+		}
+		return 0xffffffffu;
+	};
+
+	std::vector<uint32_t> dcb;
+	AppendGuestRelease(dcb, 1, 0, a, 1);
+	Append(dcb, IT_DISPATCH_DIRECT, {1u, 1u, 1u, 1u}, false);
+	AppendWait(dcb, a, 1);
+	AppendGuestRelease(dcb, 1, 0, b, 1);
+	Pm4Translator t;
+	TestOracle    o;
+	t.SetNativeLabels(&o, kTrackerVa);
+	t.SetFenceAddress(kFenceVa);
+	auto r = t.Translate(dcb);
+	Check(r.ok && r.stats.waits_native == 1 && r.stats.label_wb_stripped == 1 && r.stats.label_wb_late == 0 && r.stats.changed_ops[0x49] == 1,
+	      "the waited label's release is not a changed packet");
+	const auto pkts = Decode(r.ib);
+	Check(event_of(pkts, a) == 0x06000514u, "the waited label keeps the title's event");
+	Check(event_of(pkts, b) == (0x06000514u | wb), "the label nobody here waits on gets the write-backs");
+
+	// A wait the label's value does not meet is not the GPU's to run: the release keeps the write-backs.
+	std::vector<uint32_t> other;
+	AppendGuestRelease(other, 1, 0, c, 2);
+	AppendWait(other, c, 1);
+	Pm4Translator t2;
+	TestOracle    o2;
+	t2.SetNativeLabels(&o2, kTrackerVa);
+	t2.SetFenceAddress(kFenceVa);
+	auto r2 = t2.Translate(other);
+	Check(r2.ok && r2.stats.label_wb_stripped == 0 && r2.stats.label_wb_late == 0 && event_of(Decode(r2.ib), c) == (0x06000514u | wb),
+	      "a label whose wait its value does not meet keeps the write-backs");
+
+	// Written twice before the wait: the second write decides the wait, the first keeps the write-backs.
+	std::vector<uint32_t> twice;
+	AppendGuestRelease(twice, 1, 0, a, 1);
+	AppendGuestRelease(twice, 1, 0, a, 1);
+	AppendWait(twice, a, 1);
+	Pm4Translator t3;
+	TestOracle    o3;
+	t3.SetNativeLabels(&o3, kTrackerVa);
+	t3.SetFenceAddress(kFenceVa);
+	auto       r3 = t3.Translate(twice);
+	const auto p3 = Decode(r3.ib);
+	Check(r3.ok && r3.stats.label_wb_stripped == 1 && r3.stats.label_wb_late == 0 && event_of(p3, a, 0) == (0x06000514u | wb) &&
+	          event_of(p3, a, 1) == 0x06000514u,
+	      "of two writes of a label the one the wait reads goes as written");
+}
+
 void TestLabelsGpuOnly() {
 	using Libs::Graphics::NativeGpu::ValidateNativeIb;
 	// A label the GPU can reach is written by the GPU alone, in stream order, as on PS5. A CPU store at
@@ -7309,6 +7375,7 @@ int main() {
 	TestGpuTimestamp();
 	TestLabelsGpuOnly();
 	TestLabelWriteBackOnlyForCpu();
+	TestWaitedLabelAsWritten();
 	TestPlanRingWait();
 	TestComputeRingForQueue();
 	TestSplitIbAtPackets();
