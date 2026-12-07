@@ -1,6 +1,8 @@
 // VRR vblank timing (graphics/presentation/vrr.h), driven through a simulated title and display.
+#include "graphics/presentation/displayVblank.h"
 #include "graphics/presentation/vrr.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -98,12 +100,40 @@ void TestTitles() {
 	}
 }
 
+// The fixed-rate timer's lead to the display's vblank (graphics/presentation/displayVblank.h).
+void TestDisplayVblank() {
+	namespace Dv = Libs::VideoOut::DisplayVblank;
+	const double p60 = 1.0 / 60.0;
+	Check(Near(Dv::Grid(p60, p60), p60), "a 60 Hz output follows a 60 Hz display");
+	Check(Near(Dv::Grid(p60, 1.0 / 59.94), 1.0 / 59.94), "and one a little slower");
+	Check(Near(Dv::Grid(p60, 1.0 / 120.0), 1.0 / 120.0), "a 60 Hz output on a 120 Hz display ticks at every second vblank");
+	Check(Near(Dv::Grid(1.0 / 120.0, p60), p60 / 2.0), "a 120 Hz output on a 60 Hz display ticks twice a refresh");
+	Check(Dv::Grid(p60, 1.0 / 50.0) == 0 && Dv::Grid(p60, 1.0 / 144.0) == 0, "an output the display's rate does not divide is left alone");
+	Check(Dv::Grid(p60, 0) == 0, "no display period, no grid");
+
+	// A timer with its own phase reaches the lead and stays there, a step of at most half a millisecond at a time.
+	const Dv::Reading display {100.0, 1.0 / 59.95};
+	const double      lead = 0.006;
+	double            tick = 100.0 + 0.0129; // 4 ms short of the lead
+	double            worst = 0;
+	for (int i = 0; i < 120; i++) {
+		const double step = Dv::Correction(tick, p60, display, lead, 0.0005);
+		worst             = std::max(worst, std::fabs(step));
+		tick += p60 + step;
+	}
+	const double phase = std::remainder(tick - (display.vblank - lead), display.period);
+	Check(worst <= 0.0005 + 1e-12, "the vblanks never jump");
+	Check(std::fabs(phase) < 50e-6, "the ticks keep the lead, following the display's rate");
+	Check(Dv::Correction(tick, p60, Dv::Reading {100.0, 1.0 / 50.0}, lead, 0.0005) == 0, "no correction without a grid");
+}
+
 } // namespace
 
 int main() {
 	TestFlipDue();
 	TestNextVblank();
 	TestTitles();
+	TestDisplayVblank();
 	std::printf("VideoOutVrrTests: ok\n");
 	return 0;
 }

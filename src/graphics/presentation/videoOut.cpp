@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/native_gpu/nativeShadow.h"
+#include "graphics/presentation/displayVblank.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
@@ -1235,6 +1236,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			break;
 		}
 		const auto frame_begin = Clock::now();
+		const bool on_time     = total_wait.count() > 0;
 		total_wait -= frame_begin - sleep_begin;
 
 		VblankBegin();
@@ -1261,6 +1263,16 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		MaintainDirect();
 
 		total_wait += period - (Clock::now() - frame_begin);
+		// A tick that came on time keeps its lead to the display's vblank (DisplayVblank); one that is
+		// catching up says nothing about the timer's phase.
+		if (const double lead = DisplayVblank::Lead(); lead > 0 && on_time) {
+			DisplayVblank::Reading display;
+			if (DisplayVblank::Read(&display)) {
+				const double tick = std::chrono::duration<double>(frame_begin.time_since_epoch()).count();
+				const double step = DisplayVblank::Correction(tick, std::chrono::duration<double>(period).count(), display, lead, 0.0005);
+				total_wait += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<double>(step));
+			}
+		}
 		if (total_wait.count() < 0) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::LateVblanks);
 		}
