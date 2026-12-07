@@ -1754,14 +1754,18 @@ private:
 	// release it (with shared round-robin slots, that is a deadlock). Only then the oldest overall.
 	// Slots in the `taken` mask are skipped (the other IBs of the same CS).
 	uint32_t PickSlot(RingTarget target, const std::bitset<kSlots>& taken = {}) {
-		for (uint32_t i = 0; i < kSlots; i++) {
-			if (!taken[i] && m_slot[i].seq == 0) {
+		for (uint32_t step = 0; step < kSlots; step++) {
+			const uint32_t i = (m_pick_cursor + step) & (kSlots - 1u);
+			if (taken[i]) {
+				continue;
+			}
+			if (m_slot[i].seq == 0) {
+				m_pick_cursor = (i + 1u) & (kSlots - 1u);
 				return i;
 			}
-		}
-		for (const uint32_t i: SlotsByAge()) {
-			if (!taken[i] && WaitSeq(m_slot[i].seq, 0.0, m_slot[i].target)) {
+			if (WaitSeq(m_slot[i].seq, 0.0, m_slot[i].target)) {
 				m_slot[i].seq = 0;
+				m_pick_cursor = (i + 1u) & (kSlots - 1u);
 				return i;
 			}
 		}
@@ -1778,7 +1782,9 @@ private:
 				any = i;
 			}
 		}
-		return own != kSlots ? own : any;
+		const uint32_t chosen = own != kSlots ? own : any;
+		m_pick_cursor         = (chosen + 1u) & (kSlots - 1u);
+		return chosen;
 	}
 	// Every slot is in use: waits until the submission of any slot outside `taken` ends and returns that
 	// slot, or kSlots after `timeout_sec`. Between looks at them all it waits a moment on `first`.
@@ -1803,7 +1809,8 @@ private:
 	bool     m_gfx_mem_sync = false;
 	std::function<void()> m_before_block; // SetBeforeBlockingWait
 	std::vector<uint32_t> m_part_guard;   // SetGfxPartGuard
-	uint64_t m_slot_order = 0;
+	uint64_t m_slot_order  = 0;
+	uint32_t m_pick_cursor = 0;
 	SlotUse  m_slot[kSlots];
 	static constexpr uint32_t kDoneIps = 4, kDoneRings = 8;
 	std::atomic<uint64_t> m_done_seq[kDoneIps][kDoneRings] {}; // DoneSeq
