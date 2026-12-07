@@ -498,6 +498,31 @@ private:
 // before it looks is one whose point it sees, and one that comes after leaves the event set.
 class KfdEopEvent {
 public:
+	KfdEopEvent() = default;
+	~KfdEopEvent() { Reset(); }
+	KfdEopEvent(const KfdEopEvent&)            = delete;
+	KfdEopEvent& operator=(const KfdEopEvent&) = delete;
+
+	void Reset() {
+		if (m_kfd_fd >= 0 && m_event_id != 0) {
+			struct kfd_ioctl_destroy_event_args d {};
+			d.event_id = m_event_id;
+			int r      = -1;
+			do {
+				r = ::ioctl(m_kfd_fd, AMDKFD_IOC_DESTROY_EVENT, &d);
+			} while (r == -1 && (errno == EINTR || errno == EAGAIN));
+		}
+		if (m_page != nullptr) {
+			::munmap(const_cast<uint64_t*>(m_page), kPageBytes);
+		}
+		// Do not FREE_MEMORY_OF_GPU on a bound signal page handle: kfd_ioctl_free_memory_of_gpu
+		// rejects freeing p->signal_handle (-EBUSY) while the KFD process fd remains open.
+		m_kfd_fd   = -1;
+		m_event_id = 0;
+		m_page     = nullptr;
+		m_mailbox  = nullptr;
+	}
+
 	// True when amdgpu is the BC-250 build that signals it from every ring (bc250_gfx_eop_events 1,
 	// or 2: context id 0 from an IB goes to the EOP log too).
 	static bool FromEveryRing() {
@@ -512,25 +537,24 @@ public:
 	}
 
 	// The event's id, 0 when the kernel would not deliver it (stock amdgpu, or no KFD process).
-	static uint32_t Create(int kfd_fd) { return FromEveryRing() ? CreateEvent(kfd_fd, nullptr) : 0; }
+	static uint32_t Create(int kfd_fd) { return FromEveryRing() ? CreateEvent(kfd_fd, 0, nullptr, nullptr) : 0; }
+
+	// Creates a signal event for the patched amdgpu without arming its mailbox slot, while still
+	// providing the user-allocated 32 KiB GTT signal page required by Linux 7.3+ (kfd_kmap_event_page).
+	uint32_t OpenPatched(int kfd_fd, uint32_t gpu_id = 0, int drm_fd = -1, uint64_t signal_va = 0) {
+		return FromEveryRing() ? Init(kfd_fd, gpu_id, drm_fd, signal_va, false) : 0;
+	}
 
 	// The event on any amdgpu, signaled from KFD queues only unless FromEveryRing; `Arm` its mailbox
-	// before every wait. 0 without KFD.
-	uint32_t Stock(int kfd_fd) {
-		uint64_t offset = 0;
-		const uint32_t id = CreateEvent(kfd_fd, &offset);
-		if (id == 0 || offset == 0 || id >= kSlots) {
-			return 0;
-		}
-		void* page = ::mmap(nullptr, kSlots * 8, PROT_READ | PROT_WRITE, MAP_SHARED, kfd_fd, static_cast<off_t>(offset));
-		if (page == MAP_FAILED) {
-			std::fprintf(stderr, "KfdEopEvent: signal page mmap failed: %s\n", std::strerror(errno));
-			return 0;
-		}
-		m_mailbox = static_cast<volatile uint64_t*>(page) + id;
-		Arm();
-		return id;
+	// before every wait. 0 without KFD. Allocates a 32 KiB KFD GTT BO when `gpu_id`, `drm_fd` and
+	// `signal_va` are supplied so Linux 7.3+ (which removed legacy allocate_signal_page) succeeds
+	// via kfd_kmap_event_page, falling back to legacy event_page_offset == 0 when unavailable.
+	uint32_t Stock(int kfd_fd, uint32_t gpu_id = 0, int drm_fd = -1, uint64_t signal_va = 0) {
+		return Init(kfd_fd, gpu_id, drm_fd, signal_va, true);
 	}
+
+	// CPU mapping of the KFD signal page (4096 uint64_t slots) when user-allocated, else nullptr.
+	[[nodiscard]] volatile uint64_t* SignalPage() const { return m_page; }
 
 	// Writes the mailbox slot (anything but KFD's unsignaled value), so the next interrupt signals the event.
 	void Arm() {
@@ -556,26 +580,147 @@ public:
 	}
 
 private:
-	static constexpr uint32_t kSlots = 4096; // KFD_SIGNAL_EVENT_LIMIT
+	static constexpr uint32_t kSlots     = 4096; // KFD_SIGNAL_EVENT_LIMIT
+	static constexpr size_t   kPageBytes = static_cast<size_t>(kSlots) * sizeof(uint64_t);
 
-	static uint32_t CreateEvent(int kfd_fd, uint64_t* page_offset) {
+	static int KfdIoctl(int kfd_fd, unsigned long request, void* arg) {
+		int r = -1;
+		do {
+			r = ::ioctl(kfd_fd, request, arg);
+		} while (r == -1 && (errno == EINTR || errno == EAGAIN));
+		return r == -1 ? -errno : 0;
+	}
+
+	static void FreeKfdBo(int kfd_fd, uint64_t handle) {
+		if (handle == 0) {
+			return;
+		}
+		struct kfd_ioctl_free_memory_of_gpu_args f {};
+		f.handle = handle;
+		KfdIoctl(kfd_fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &f);
+	}
+
+	static void DestroyEvent(int kfd_fd, uint32_t id) {
+		if (id == 0) {
+			return;
+		}
+		struct kfd_ioctl_destroy_event_args d {};
+		d.event_id = id;
+		KfdIoctl(kfd_fd, AMDKFD_IOC_DESTROY_EVENT, &d);
+	}
+
+	static uint32_t CreateEvent(int kfd_fd, uint64_t in_page_offset, uint64_t* page_offset, uint32_t* slot_index,
+	                            bool log_error = true) {
 		if (kfd_fd < 0) {
 			return 0;
 		}
 		struct kfd_ioctl_create_event_args a {};
-		a.event_type = KFD_IOC_EVENT_SIGNAL;
-		a.auto_reset = 1;
-		if (::ioctl(kfd_fd, AMDKFD_IOC_CREATE_EVENT, &a) != 0) {
-			std::fprintf(stderr, "KfdEopEvent: CREATE_EVENT failed: %s\n", std::strerror(errno));
+		a.event_page_offset = in_page_offset;
+		a.event_type        = KFD_IOC_EVENT_SIGNAL;
+		a.auto_reset        = 1;
+		const int r         = KfdIoctl(kfd_fd, AMDKFD_IOC_CREATE_EVENT, &a);
+		if (r != 0) {
+			if (log_error) {
+				std::fprintf(stderr, "KfdEopEvent: CREATE_EVENT failed: %s\n", std::strerror(-r));
+			}
 			return 0;
 		}
 		if (page_offset != nullptr) {
 			*page_offset = a.event_page_offset;
 		}
+		if (slot_index != nullptr) {
+			*slot_index = a.event_slot_index;
+		}
 		return a.event_id;
 	}
 
-	volatile uint64_t* m_mailbox = nullptr;
+	uint32_t Init(int kfd_fd, uint32_t gpu_id, int drm_fd, uint64_t signal_va, bool arm_mailbox) {
+		Reset();
+		if (kfd_fd < 0) {
+			return 0;
+		}
+		// Modern KFD ABI (since Linux 4.18, mandatory on Linux 7.3+): allocate a 32 KiB coherent GTT
+		// buffer via AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, pass its handle in event_page_offset for
+		// kfd_kmap_event_page(), and mmap the buffer through the DRM render node.
+		if (gpu_id != 0 && drm_fd >= 0 && signal_va != 0) {
+			struct kfd_ioctl_alloc_memory_of_gpu_args alloc {};
+			alloc.va_addr = signal_va;
+			alloc.size    = kPageBytes;
+			alloc.gpu_id  = gpu_id;
+			alloc.flags   = KFD_IOC_ALLOC_MEM_FLAGS_GTT | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
+			                KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT;
+			const int ar = KfdIoctl(kfd_fd, AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &alloc);
+			if (ar == 0 && alloc.handle != 0) {
+				uint32_t       slot = 0;
+				const uint32_t id   = CreateEvent(kfd_fd, alloc.handle, nullptr, &slot, /*log_error=*/false);
+				if (id != 0) {
+					const uint32_t idx = (slot != 0 && slot < kSlots) ? slot : id;
+					if (idx >= kSlots) {
+						DestroyEvent(kfd_fd, id);
+						return 0;
+					}
+					void* page = ::mmap(nullptr, kPageBytes, PROT_READ | PROT_WRITE, MAP_SHARED, drm_fd,
+					                    static_cast<off_t>(alloc.mmap_offset));
+					if (page == MAP_FAILED) {
+						std::fprintf(stderr, "KfdEopEvent: user signal page mmap failed: %s\n", std::strerror(errno));
+						if (arm_mailbox) {
+							DestroyEvent(kfd_fd, id);
+							return 0;
+						}
+						m_kfd_fd   = kfd_fd;
+						m_event_id = id;
+						return id;
+					}
+					m_kfd_fd   = kfd_fd;
+					m_event_id = id;
+					m_page     = static_cast<volatile uint64_t*>(page);
+					if (arm_mailbox) {
+						m_mailbox = m_page + idx;
+						Arm();
+					}
+					return id;
+				}
+				// CREATE_EVENT rejected the BO before binding p->signal_page; free it before fallback.
+				FreeKfdBo(kfd_fd, alloc.handle);
+			} else if (ar != 0) {
+				std::fprintf(stderr, "KfdEopEvent: signal page alloc failed: %s\n", std::strerror(-ar));
+			}
+		}
+		// Legacy fallback for older kernels with kernel-allocated KFD_MMAP_TYPE_EVENTS signal page.
+		uint64_t       offset = 0;
+		uint32_t       slot   = 0;
+		const uint32_t id     = CreateEvent(kfd_fd, 0, &offset, &slot);
+		if (id == 0) {
+			return 0;
+		}
+		if (!arm_mailbox) {
+			m_kfd_fd   = kfd_fd;
+			m_event_id = id;
+			return id;
+		}
+		const uint32_t idx = (slot != 0 && slot < kSlots) ? slot : id;
+		if (offset == 0 || idx >= kSlots) {
+			DestroyEvent(kfd_fd, id);
+			return 0;
+		}
+		void* page = ::mmap(nullptr, kPageBytes, PROT_READ | PROT_WRITE, MAP_SHARED, kfd_fd, static_cast<off_t>(offset));
+		if (page == MAP_FAILED) {
+			std::fprintf(stderr, "KfdEopEvent: signal page mmap failed: %s\n", std::strerror(errno));
+			DestroyEvent(kfd_fd, id);
+			return 0;
+		}
+		m_kfd_fd   = kfd_fd;
+		m_event_id = id;
+		m_page     = static_cast<volatile uint64_t*>(page);
+		m_mailbox  = m_page + idx;
+		Arm();
+		return id;
+	}
+
+	int                m_kfd_fd   = -1;
+	uint32_t           m_event_id = 0;
+	volatile uint64_t* m_page     = nullptr;
+	volatile uint64_t* m_mailbox  = nullptr;
 };
 
 // The patched amdgpu's EOP log (kfd_bc250_eop_log): every end-of-pipe interrupt of this VM whose
@@ -588,17 +733,28 @@ public:
 	static constexpr uint32_t kEventBit = 1u << 27u;
 
 	// True once the log is registered; false on a kernel without it (ENOTTY) or without KFD.
-	bool Open(int kfd_fd) {
+	// When `shared_page` is supplied (from KfdEopEvent::SignalPage on Linux 7.3+), reuse that CPU
+	// mapping instead of mmapping /dev/kfd.
+	bool Open(int kfd_fd, volatile uint64_t* shared_page = nullptr) {
 		struct kfd_ioctl_create_event_args a {};
 		a.event_type = KFD_IOC_EVENT_SIGNAL;
 		a.auto_reset = 1;
-		if (kfd_fd < 0 || ::ioctl(kfd_fd, AMDKFD_IOC_CREATE_EVENT, &a) != 0 || a.event_page_offset == 0) {
+		if (kfd_fd < 0 || ::ioctl(kfd_fd, AMDKFD_IOC_CREATE_EVENT, &a) != 0) {
 			return false;
 		}
-		void* page = ::mmap(nullptr, kPageBytes, PROT_READ | PROT_WRITE, MAP_SHARED, kfd_fd, static_cast<off_t>(a.event_page_offset));
-		if (page == MAP_FAILED) {
-			std::fprintf(stderr, "KfdEopLog: signal page mmap failed: %s\n", std::strerror(errno));
-			return false;
+		volatile uint64_t* slots     = shared_page;
+		void*              mapped    = nullptr;
+		if (slots == nullptr) {
+			if (a.event_page_offset == 0) {
+				return false;
+			}
+			mapped = ::mmap(nullptr, kPageBytes, PROT_READ | PROT_WRITE, MAP_SHARED, kfd_fd,
+			                static_cast<off_t>(a.event_page_offset));
+			if (mapped == MAP_FAILED) {
+				std::fprintf(stderr, "KfdEopLog: signal page mmap failed: %s\n", std::strerror(errno));
+				return false;
+			}
+			slots = static_cast<volatile uint64_t*>(mapped);
 		}
 		struct {
 			uint32_t event_id;
@@ -608,12 +764,14 @@ public:
 			if (errno != ENOTTY) {
 				std::fprintf(stderr, "KfdEopLog: registering the log failed: %s\n", std::strerror(errno));
 			}
-			::munmap(page, kPageBytes);
+			if (mapped != nullptr) {
+				::munmap(mapped, kPageBytes);
+			}
 			return false;
 		}
 		m_fd    = kfd_fd;
 		m_event = a.event_id;
-		m_slots = static_cast<volatile uint64_t*>(page);
+		m_slots = slots;
 		return true;
 	}
 

@@ -233,6 +233,7 @@ public:
 				m_owner              = false;
 				if (point != 0) {
 					m_gem->WaitVaUpdates(50, point);
+					m_gem->PublishPendingMappings(point);
 				}
 			} else if (m_nested) {
 				DeferredVa().depth--;
@@ -602,7 +603,7 @@ public:
 			return false;
 		}
 		std::lock_guard<std::mutex> lock(m_lock);
-		m_mapping_index.Erase(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
+		EraseMappingIndexUnlocked(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
 		bool ok = ForEachBackingPiece(offset, size,
 		                              [&](const Bo& bo, uint64_t bo_size, uint64_t inner, bool resident, bool carved, uint64_t done, uint64_t part) {
 			void* const dst = reinterpret_cast<void*>(vaddr + done);
@@ -621,7 +622,7 @@ public:
 		if (ok) {
 			EraseViewsUnlocked(vaddr, size);
 			SetViewUnlocked(vaddr, View {size, offset, false});
-			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, false});
+			ReplaceMappingIndexUnlocked(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, false});
 		}
 		return ok;
 	}
@@ -636,7 +637,7 @@ public:
 			return false;
 		}
 		std::unique_lock<std::mutex> lock(m_lock);
-		m_mapping_index.Erase(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
+		EraseMappingIndexUnlocked(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
 		VaSync                      va_sync(*this, lock, !InPrtApertureUnlocked(vaddr, size));
 		const bool                  over_prt = PreSplitNetUnlocked(vaddr, size);
 		// The pre-split's PRT ops stay their own ioctls (see PreSplitNetUnlocked); the view's pieces go out together.
@@ -659,12 +660,18 @@ public:
 			EraseViewsUnlocked(vaddr, size);
 			SetViewUnlocked(vaddr, View {size, offset, true});
 		}
-		// Publish only after the existing page-table wait. Unrelated lookups can proceed while
-		// it waits; a pending/replaced range is not advertised as ready for GPU writes.
-		va_sync.Finish();
+		// Publish only after the page-table wait lands, without holding m_lock during the wait and
+		// while honoring DeferVaSync coalescing. Any intervening erase/remap clips the pending range
+		// so a stale bind cannot resurrect an unbound view.
 		if (ok) {
-			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, true});
+			const GpuMappingIndex::Range range {vaddr, vaddr + size, true};
+			if (const uint64_t pt = va_sync.PendingPoint(); pt != 0) {
+				QueuePendingMappingUnlocked(GpuMappingIndex::Kind::Direct, range, pt);
+			} else {
+				ReplaceMappingIndexUnlocked(GpuMappingIndex::Kind::Direct, range);
+			}
 		}
+		va_sync.Finish(true);
 		return ok;
 	}
 
@@ -1207,10 +1214,16 @@ public:
 			}
 			any = RegisterExternalUnlocked(s, sz, gpu_write && writable, pending) || any;
 		});
-		va_sync.Finish();
-		for (const auto& range: pending) {
-			m_mapping_index.Replace(GpuMappingIndex::Kind::External, range);
+		if (const uint64_t pt = va_sync.PendingPoint(); pt != 0) {
+			for (const auto& range: pending) {
+				QueuePendingMappingUnlocked(GpuMappingIndex::Kind::External, range, pt);
+			}
+		} else {
+			for (const auto& range: pending) {
+				ReplaceMappingIndexUnlocked(GpuMappingIndex::Kind::External, range);
+			}
 		}
+		va_sync.Finish(true);
 		return any;
 	}
 
@@ -1227,7 +1240,7 @@ public:
 		ClearExternalRangeUnlocked(vaddr, size, pending);
 		MapNetHolesUnlocked(vaddr, size, false); // CloseExternal left the net's holes PRT
 		for (const auto& range: pending) {
-			m_mapping_index.Replace(GpuMappingIndex::Kind::External, range);
+			ReplaceMappingIndexUnlocked(GpuMappingIndex::Kind::External, range);
 		}
 		return true;
 	}
@@ -1880,6 +1893,87 @@ private:
 		return state;
 	}
 
+	struct PendingMapping {
+		uint64_t begin    = 0;
+		uint64_t end      = 0;
+		bool     writable = false;
+		uint64_t point    = 0;
+	};
+	using PendingMap = std::map<uint64_t, PendingMapping>;
+
+	PendingMap& PendingForUnlocked(GpuMappingIndex::Kind kind) const {
+		return kind == GpuMappingIndex::Kind::Direct ? m_pending_direct : m_pending_external;
+	}
+	void UpdateHasPendingUnlocked() const {
+		m_has_pending_index.store(!m_pending_direct.empty() || !m_pending_external.empty(),
+		                          std::memory_order_release);
+	}
+	void ErasePendingUnlocked(GpuMappingIndex::Kind kind, uint64_t begin, uint64_t end) const {
+		auto& pending = PendingForUnlocked(kind);
+		if (pending.empty() || begin >= end) {
+			return;
+		}
+		auto it = pending.upper_bound(begin);
+		if (it != pending.begin()) {
+			--it;
+		}
+		bool changed = false;
+		while (it != pending.end() && it->first < end) {
+			const PendingMapping old = it->second;
+			if (old.end <= begin) {
+				++it;
+				continue;
+			}
+			it      = pending.erase(it);
+			changed = true;
+			if (old.begin < begin) {
+				pending.emplace(old.begin, PendingMapping {old.begin, begin, old.writable, old.point});
+			}
+			if (old.end > end) {
+				pending.emplace(end, PendingMapping {end, old.end, old.writable, old.point});
+			}
+		}
+		if (changed) {
+			UpdateHasPendingUnlocked();
+		}
+	}
+	void EraseMappingIndexUnlocked(GpuMappingIndex::Kind kind, uint64_t begin, uint64_t end) const {
+		ErasePendingUnlocked(kind, begin, end);
+		m_mapping_index.Erase(kind, begin, end);
+	}
+	void ReplaceMappingIndexUnlocked(GpuMappingIndex::Kind kind, GpuMappingIndex::Range range) const {
+		ErasePendingUnlocked(kind, range.begin, range.end);
+		m_mapping_index.Replace(kind, range);
+	}
+	void QueuePendingMappingUnlocked(GpuMappingIndex::Kind kind, GpuMappingIndex::Range range, uint64_t point) const {
+		if (range.begin >= range.end) {
+			return;
+		}
+		ErasePendingUnlocked(kind, range.begin, range.end);
+		PendingForUnlocked(kind).emplace(range.begin,
+		                                 PendingMapping {range.begin, range.end, range.writable, point});
+		m_has_pending_index.store(true, std::memory_order_release);
+	}
+	void PublishPendingMappings(uint64_t point) const {
+		if (!m_has_pending_index.load(std::memory_order_acquire)) {
+			return;
+		}
+		std::lock_guard<std::mutex> lock(m_lock);
+		auto                        drain = [&](GpuMappingIndex::Kind kind, PendingMap& pending) {
+			for (auto it = pending.begin(); it != pending.end();) {
+				if (it->second.point <= point) {
+					m_mapping_index.Replace(kind, {it->second.begin, it->second.end, it->second.writable});
+					it = pending.erase(it);
+				} else {
+					++it;
+				}
+			}
+		};
+		drain(GpuMappingIndex::Kind::Direct, m_pending_direct);
+		drain(GpuMappingIndex::Kind::External, m_pending_external);
+		UpdateHasPendingUnlocked();
+	}
+
 	struct VaSync {
 		const GemBacking&             g;
 		const uint64_t                start;
@@ -1889,6 +1983,9 @@ private:
 		VaSync(const GemBacking& b, std::unique_lock<std::mutex>& l, bool wait = true)
 		    : g(b), start(b.m_va_point), on(wait), lock(&l) {}
 		~VaSync() { Finish(true); }
+		[[nodiscard]] uint64_t PendingPoint() const {
+			return (on && g.m_va_syncobj != 0 && g.m_va_point != start) ? g.m_va_point : 0;
+		}
 		void Finish(bool release = false) {
 			if (on && g.m_va_point != start) {
 				const uint64_t point = g.m_va_point;
@@ -1908,6 +2005,7 @@ private:
 				if (release && lock != nullptr && lock->owns_lock()) {
 					lock->unlock();
 					g.WaitVaUpdates(50, point);
+					g.PublishPendingMappings(point);
 				} else {
 					g.WaitVaUpdates();
 				}
@@ -2631,7 +2729,7 @@ private:
 
 	// Forgets views in [vaddr, vaddr + size), keeping the parts of straddling views outside it.
 	void EraseViewsUnlocked(uint64_t vaddr, uint64_t size) {
-		m_mapping_index.Erase(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
+		EraseMappingIndexUnlocked(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
 		const uint64_t                            end = vaddr + size;
 		std::vector<std::pair<uint64_t, View>>    keep;
 		auto                                      it = m_views.upper_bound(vaddr);
@@ -3297,7 +3395,7 @@ private:
 			if (it->second.end > vaddr) {
 				// CloseExternal frees the entire old buffer, including any surviving tails.
 				// Invalidate it before that operation; publish re-registered tails with the caller.
-				m_mapping_index.Erase(GpuMappingIndex::Kind::External, it->first, it->second.end);
+				EraseMappingIndexUnlocked(GpuMappingIndex::Kind::External, it->first, it->second.end);
 				overlapping.emplace_back(it->first, it->second);
 				it = m_external.erase(it);
 			} else {
@@ -3408,8 +3506,11 @@ private:
 	// For each block, the guest VAs of the views that map some of its bytes (IndexViewUnlocked), so promoting a
 	// block visits its own views, not all of them: a title maps tens of thousands of views.
 	std::vector<std::vector<uint64_t>> m_block_views;
-	std::map<uint64_t, uint64_t>  m_coherent;  // backing ranges of coherent memory types: start -> end
-	GpuMappingIndex              m_mapping_index; // read-only queries never acquire m_lock
+	std::map<uint64_t, uint64_t>  m_coherent;         // backing ranges of coherent memory types: start -> end
+	mutable GpuMappingIndex       m_mapping_index;    // read-only queries never acquire m_lock
+	mutable PendingMap            m_pending_direct;   // BindView ranges awaiting WaitVaUpdates
+	mutable PendingMap            m_pending_external; // BindExternal ranges awaiting WaitVaUpdates
+	mutable std::atomic<bool>     m_has_pending_index {false};
 	Bo                            m_dummy;     // GPU target of every non-resident block
 	uint8_t*                      m_dummy_cpu = nullptr;
 	static inline std::atomic<uint32_t> s_promoting {0}; // blocks being moved right now
