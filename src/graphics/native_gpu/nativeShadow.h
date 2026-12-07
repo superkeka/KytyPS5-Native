@@ -165,6 +165,10 @@ void ShadowSetTessellationRings(uint64_t tf_ring_base, uint32_t tf_ring_bytes, u
 void ShadowFlipStats(double present_seconds);
 // KYTY_NATIVE_GPU_FLIP_TRACE: the title has just submitted a DCB (agc), before the pipeline takes it.
 void ShadowNoteDcbSubmit();
+// Lock-free hint from presentation (FlipQueue::Prepare / Presenter::Present) that a short Vulkan
+// present CS is about to be queued on gfx_0.0.0: lets an open native stream end cleanly at the
+// next chunk boundary instead of trapping the present copy behind the rest of the frame.
+void ShadowYieldGfxRing();
 
 // Stops the title's native GPU work where it stands before the process goes (the game menu's exit,
 // exec, a fatal error; SIGTERM, SIGINT and SIGHUP do it themselves), as the PS5 kernel stops a title's

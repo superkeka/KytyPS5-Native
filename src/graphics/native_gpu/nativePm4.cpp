@@ -2078,6 +2078,8 @@ void LogBranch(std::FILE* f, std::span<const uint32_t> in, size_t dw, uint32_t l
 	std::fflush(f);
 }
 
+static std::atomic<BeforeRewindWaitFn> g_before_rewind_wait {nullptr};
+
 // A REWIND holds the CP until the title sets its valid bit, which it does once it has written what comes after
 // (the next chunk and the chain to it): the inlining waits the same way, up to KYTY_NATIVE_GPU_REWIND_WAIT_MS
 // (10000 by default).
@@ -2085,6 +2087,9 @@ static bool WaitRewindValid(const uint32_t* control) {
 	auto valid = [control] { return (__atomic_load_n(control, __ATOMIC_ACQUIRE) & 0x80000000u) != 0; };
 	if (valid()) {
 		return true;
+	}
+	if (const auto hook = g_before_rewind_wait.load(std::memory_order_acquire); hook != nullptr) {
+		hook();
 	}
 	struct Count {
 		std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
@@ -2376,6 +2381,60 @@ static bool StopsAtRewind(std::span<const uint32_t> in, RewindStop* out, int hop
 
 void SetFlattenStop(const uint32_t* at) {
 	t_flatten_stop = at;
+}
+
+void SetBeforeRewindWait(BeforeRewindWaitFn fn) {
+	g_before_rewind_wait.store(fn, std::memory_order_release);
+}
+
+void SplitDcbChunks(std::span<const uint32_t> whole, std::span<const uint32_t> marks, bool guest_marks, uint32_t guest_min_dw,
+                    uint32_t fixed_dw, uint32_t max_guest_dw, std::vector<std::pair<uint32_t, uint32_t>>* chunks) {
+	chunks->clear();
+	uint32_t begin      = 0;
+	uint32_t cond_until = 0;
+	bool     predicated = false;
+	size_t   next_mark  = 0;
+	for (uint32_t dw = 0; dw < whole.size();) {
+		const uint32_t header = whole[dw];
+		// The filler NOP (count 0x3fff), which libSceAgc writes too (AgcCbNop of one dword), is one dword.
+		const uint32_t size = (header >> 30u) != 3u || (header & 0x3fffff00u) == 0x3fff1000u ? 1u : ((header >> 16u) & 0x3fffu) + 2u;
+		if ((header >> 30u) == 3u) {
+			const uint32_t op = (header >> 8u) & 0xffu;
+			if (op == IT_COND_EXEC && size >= 5 && dw + 4u < whole.size()) { // COND_EXEC: EXEC_COUNT dwords follow
+				cond_until = std::max(cond_until, dw + size + (whole[dw + 4u] & 0x3fffu));
+			} else if (op == IT_SET_PREDICATION && size >= 3 && dw + size <= whole.size()) {
+				// SET_PREDICATION state does not survive across CS boundaries: keep predicated ranges intact.
+				constexpr uint32_t kFlagsMask = 0x00071100u; // PRED_BOOL, HINT, PRED_OP
+				uint32_t           flags      = 0;
+				if (size >= 4 && (whole[dw + 1u] & ~kFlagsMask) == 0 && whole[dw + 3u] <= 0xffffu) {
+					flags = whole[dw + 1u];
+				} else {
+					flags = whole[dw + 2u] & kFlagsMask;
+				}
+				predicated = ((flags >> 16u) & 0x7u) != 0; // PRED_OP: 0 = CLEAR
+			}
+		}
+		// WaitUntilSafeForRendering: its label wait, libSceAgc's end marker and the padding stay in one chunk. The
+		// translator leaves the wait to Kyty's command processor only when it sees the padding follow; cut off from
+		// it, the wait would hold the GPU on a label the frame's own flip, reserved when it was recorded, keeps at 1.
+		if (const uint32_t group = WaitFlipGroupDw(whole, dw); group != 0) {
+			cond_until = std::max(cond_until, dw + group);
+		}
+		dw += size;
+		while (next_mark < marks.size() && marks[next_mark] < dw) {
+			next_mark++;
+		}
+		const uint32_t span = dw - begin;
+		const bool     at_cut =
+		    guest_marks ? ((next_mark < marks.size() && marks[next_mark] == dw && span >= guest_min_dw) ||
+		                   (max_guest_dw != 0 && span >= max_guest_dw))
+		                : (fixed_dw != 0 && span >= fixed_dw);
+		if (at_cut && dw >= cond_until && !predicated && dw < whole.size()) {
+			chunks->emplace_back(begin, dw);
+			begin = dw;
+		}
+	}
+	chunks->emplace_back(begin, static_cast<uint32_t>(whole.size()));
 }
 
 // The first REWIND the title has not set valid on the top level of `in` and along its chain, however long the chain is

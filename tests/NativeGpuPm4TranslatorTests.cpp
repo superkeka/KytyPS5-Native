@@ -7224,6 +7224,195 @@ void TestCondExecThroughFlatten() {
 
 } // namespace
 
+void TestSplitDcbChunks() {
+	using Libs::Graphics::NativeGpu::SplitDcbChunks;
+	// 1) Guest marks: merges segments below guest_min_dw, cuts at marks once >= guest_min_dw.
+	std::vector<uint32_t> dcb;
+	std::vector<uint32_t> marks;
+	for (int s = 0; s < 4; s++) {
+		for (int i = 0; i < 6; i++) {
+			Append(dcb, IT_SET_CONTEXT_REG, {0x10u, static_cast<uint32_t>(s * 10 + i)}, false); // 3 dw each = 18 dw/seg
+		}
+		marks.push_back(static_cast<uint32_t>(dcb.size()));
+	}
+	std::vector<std::pair<uint32_t, uint32_t>> chunks;
+	SplitDcbChunks(dcb, marks, true, 30u, 0u, 0u, &chunks);
+	Check(chunks.size() == 2 && chunks[0] == std::make_pair(0u, 36u) && chunks[1] == std::make_pair(36u, 72u),
+	      "SplitDcbChunks: guest marks merge short segments up to guest_min_dw");
+
+	// 2) max_guest_dw splits a flat buffer (no marks) into bounded slices at packet boundaries.
+	SplitDcbChunks(dcb, {}, true, 1024u, 0u, 24u, &chunks);
+	Check(chunks.size() == 3 && chunks[0] == std::make_pair(0u, 24u) && chunks[1] == std::make_pair(24u, 48u) &&
+	          chunks[2] == std::make_pair(48u, 72u),
+	      "SplitDcbChunks: max_guest_dw caps flat segments at packet boundaries");
+
+	// 3) Never splits inside an active IT_SET_PREDICATION (0x20) range (gfx10 4-dw form), resumes once cleared.
+	constexpr uint32_t    kSetPredication = 0x20u;
+	std::vector<uint32_t> pred;
+	// SET_PREDICATION enable: flags=(PRED_OP=1 << 16), addr_lo=0x1000, addr_hi=0
+	Append(pred, kSetPredication, {1u << 16u, 0x1000u, 0u}, false);
+	for (int i = 0; i < 12; i++) {
+		Append(pred, IT_SET_CONTEXT_REG, {0x10u, static_cast<uint32_t>(i)}, false); // 36 dw predicated
+	}
+	// SET_PREDICATION clear: flags=0, addr_lo=0, addr_hi=0
+	Append(pred, kSetPredication, {0u, 0u, 0u}, false);
+	const uint32_t pred_end = static_cast<uint32_t>(pred.size());
+	for (int i = 0; i < 8; i++) {
+		Append(pred, IT_SET_CONTEXT_REG, {0x11u, static_cast<uint32_t>(i)}, false); // 24 dw unpredicated
+	}
+	SplitDcbChunks(pred, {}, true, 1024u, 0u, 12u, &chunks);
+	Check(chunks.size() >= 2 && chunks[0].first == 0u && chunks[0].second == pred_end,
+	      "SplitDcbChunks: does not split inside active gfx10 SET_PREDICATION range");
+
+	// 4) Never splits inside legacy 3-dw IT_SET_PREDICATION range either.
+	std::vector<uint32_t> pred_old;
+	Append(pred_old, kSetPredication, {0x1000u, 2u << 16u}, false); // addr_lo, flags(PRED_OP=2)
+	for (int i = 0; i < 10; i++) {
+		Append(pred_old, IT_SET_CONTEXT_REG, {0x10u, static_cast<uint32_t>(i)}, false);
+	}
+	Append(pred_old, kSetPredication, {0u, 0u}, false); // clear
+	const uint32_t pred_old_end = static_cast<uint32_t>(pred_old.size());
+	for (int i = 0; i < 6; i++) {
+		Append(pred_old, IT_SET_CONTEXT_REG, {0x11u, static_cast<uint32_t>(i)}, false);
+	}
+	SplitDcbChunks(pred_old, {}, true, 1024u, 0u, 12u, &chunks);
+	Check(chunks.size() >= 2 && chunks[0] == std::make_pair(0u, pred_old_end),
+	      "SplitDcbChunks: does not split inside legacy 3-dw SET_PREDICATION range");
+
+	// 5) Never splits inside COND_EXEC skip range.
+	std::vector<uint32_t> cond;
+	Append(cond, 0x22u, {0x1000u, 0u, 0u, 18u}, false); // COND_EXEC skipping next 18 dw
+	for (int i = 0; i < 6; i++) {
+		Append(cond, IT_SET_CONTEXT_REG, {0x10u, static_cast<uint32_t>(i)}, false); // 18 dw
+	}
+	const uint32_t cond_end = static_cast<uint32_t>(cond.size());
+	for (int i = 0; i < 6; i++) {
+		Append(cond, IT_SET_CONTEXT_REG, {0x11u, static_cast<uint32_t>(i)}, false);
+	}
+	SplitDcbChunks(cond, {}, true, 1024u, 0u, 9u, &chunks);
+	Check(chunks.size() >= 2 && chunks[0] == std::make_pair(0u, cond_end),
+	      "SplitDcbChunks: does not split inside COND_EXEC range");
+}
+
+void TestBeforeRewindWaitHook() {
+	using Libs::Graphics::NativeGpu::FlattenIndirectBuffers;
+	using Libs::Graphics::NativeGpu::SetBeforeRewindWait;
+	static uint32_t* s_ctrl = nullptr;
+	static int       s_calls = 0;
+	SetBeforeRewindWait([] {
+		s_calls++;
+		if (s_ctrl != nullptr) {
+			__atomic_store_n(s_ctrl, 0x80000000u, __ATOMIC_RELEASE);
+		}
+	});
+	// Fast path: already valid REWIND must not invoke hook.
+	std::vector<uint32_t> valid_buf = {Pkt3(0x59u, 1, false), 0x80000000u, Pkt3(IT_DRAW_INDEX_AUTO, 2, false), 3u, 0u};
+	std::vector<uint32_t> flat;
+	s_ctrl  = nullptr;
+	s_calls = 0;
+	Check(FlattenIndirectBuffers(valid_buf, &flat) && s_calls == 0,
+	      "SetBeforeRewindWait: not called when REWIND is already valid");
+
+	// Slow path: invalid REWIND invokes hook before sleeping; hook validates it and flattening succeeds.
+	std::vector<uint32_t> wait_buf = {Pkt3(0x59u, 1, false), 0u, Pkt3(IT_DRAW_INDEX_AUTO, 2, false), 3u, 0u};
+	s_ctrl  = &wait_buf[1];
+	s_calls = 0;
+	Check(FlattenIndirectBuffers(wait_buf, &flat) && s_calls == 1 && flat.size() == 3,
+	      "SetBeforeRewindWait: called once before sleeping on invalid REWIND");
+	s_ctrl = nullptr;
+	SetBeforeRewindWait(nullptr);
+}
+
+void TestCpShadowSlicedStream() {
+	using Libs::Graphics::NativeGpu::CpShadowTailOk;
+	using Libs::Graphics::NativeGpu::ValidateNativeIb;
+	Pm4Translator t;
+	TestOracle    o;
+	t.SetNativeLabels(&o, kTrackerVa);
+	t.SetFenceAddress(kFenceVa);
+	t.SetCpShadow(kTestShadowVa, CpShadowMode::Load);
+	t.SetCpShadowGatedLoads(true);
+	Start(t, {{0x10Fu, 0x1111u}}, {{0x00Cu, 0x2222u}, {0x240u, 0x3333u}}, {{0x24Au, 0x4444u}});
+
+	// 4 chunks split into 2 slices:
+	//   Slice 1 = chunk 0 (head, preamble) + chunk 1 (cont, no preamble) + EmitCpShadowOff
+	//   Foreign client (KWin / Vulkan present) runs in between and clobbers registers!
+	//   Slice 2 = chunk 2 (fresh slice head, gated preamble) + chunk 3 (cont, no preamble) + EmitCpShadowOff
+	std::vector<uint32_t> c0, c1, c2, c3;
+	Append(c0, IT_SET_CONTEXT_REG, {0x10Fu, 0xaaaa0001u}, false);
+	Append(c0, IT_DRAW_INDEX_AUTO, {3u, 0u}, false);
+	Append(c1, IT_SET_SH_REG, {0x00Cu, 0xbbbb0002u}, false);
+	Append(c1, IT_DRAW_INDEX_AUTO, {3u, 0u}, false);
+	Append(c2, IT_SET_UCONFIG_REG, {0x24Au, 0xcccc0003u}, false);
+	Append(c2, IT_DRAW_INDEX_AUTO, {3u, 0u}, false);
+	Append(c3, IT_SET_SH_REG, {0x240u, 0xdddd0004u}, true);
+	Append(c3, IT_DRAW_INDEX_AUTO, {3u, 0u}, false);
+
+	auto translate_chunk = [&](const std::vector<uint32_t>& dcb, bool continues) {
+		t.SetPreambleFromStart(true);
+		t.SetNoPreamble(continues);
+		auto r = t.Translate(dcb);
+		t.SetNoPreamble(false);
+		t.SetPreambleFromStart(false);
+		Check(r.ok && r.segments.size() == 1 && r.cp_shadow, "sliced stream chunk translated");
+		return r;
+	};
+	const auto r0 = translate_chunk(c0, false);
+	const auto r1 = translate_chunk(c1, true);
+	const auto r2 = translate_chunk(c2, false);
+	const auto r3 = translate_chunk(c3, true);
+	Check(r0.segments[0].cp_shadow_head && !r1.segments[0].cp_shadow_head && r2.segments[0].cp_shadow_head &&
+	          !r3.segments[0].cp_shadow_head,
+	      "each slice head carries its gated shadow preamble, continuations carry none");
+
+	auto build_slice = [](const Pm4TranslateResult& head_r, const Pm4TranslateResult& cont_r) {
+		CpShadowBatch         b;
+		std::vector<uint32_t> ib;
+		b.Append(ib, Segment(head_r, 0), CpShadowPiece {true, true, {}});
+		b.Append(ib, Segment(cont_r, 0), CpShadowPiece {true, false, cont_r.cp_shadow_resume});
+		Check(b.Front(false, false).empty() && b.EndOn(false), "slice starts with head and ends with shadowing on");
+		EmitCpShadowOff(ib);
+		return ib;
+	};
+	const auto slice1 = build_slice(r0, r1);
+	const auto slice2 = build_slice(r2, r3);
+
+	SetCpShadowValidation(kTestShadowVa);
+	Check(ValidateNativeIb(slice1, false, nullptr, NativeIbKind::Gfx) && CpShadowTailOk(slice1),
+	      "slice 1 passes strict gfx validation and CpShadowTailOk");
+	Check(ValidateNativeIb(slice2, false, nullptr, NativeIbKind::Gfx) && CpShadowTailOk(slice2),
+	      "slice 2 passes strict gfx validation and CpShadowTailOk");
+	SetCpShadowValidation(0);
+
+	ToyCp cp;
+	cp.Seed(t);
+	// Slice 1 runs after another context (amdgpu ring header enables LOADs).
+	cp.load = 0x81018002u;
+	cp.Job(slice1);
+	Check(cp.cx[0x10Fu] == 0xaaaa0001u && cp.sh[0x00Cu] == 0xbbbb0002u && cp.s[kCpShadowContextDw + 0x10Fu] == 0xaaaa0001u &&
+	          cp.s[kCpShadowShDw + 0x00Cu] == 0xbbbb0002u,
+	      "slice 1 updates hardware registers and shadow buffer S");
+
+	// KWin / Vulkan present runs between slice 1 and slice 2 and clobbers all hardware registers!
+	cp.Foreign();
+	Check(cp.cx[0x10Fu] == 0xdead0001u && cp.sh[0x00Cu] == 0xdead0002u, "foreign client clobbered hardware registers");
+	Check(cp.s[kCpShadowContextDw + 0x10Fu] == 0xaaaa0001u && cp.s[kCpShadowShDw + 0x00Cu] == 0xbbbb0002u,
+	      "foreign client did not touch S (shadowing was off)");
+
+	// Slice 2 runs after foreign client (amdgpu ring header sets AMDGPU_HAVE_CTX_SWITCH -> LOADs enabled).
+	cp.load = 0x81018002u;
+	cp.Job(slice2);
+	Check(cp.cx[0x10Fu] == 0xaaaa0001u && cp.sh[0x00Cu] == 0xbbbb0002u && cp.uc[0x24Au] == 0xcccc0003u && cp.sh[0x240u] == 0xdddd0004u,
+	      "slice 2 gated preamble reloads every register from S after foreign client and applies slice 2's writes");
+
+	// Back-to-back uncontended slice (same context: amdgpu leaves LOADs disabled and the CP retains
+	// our shadow bases from the immediately-preceding job of this context -> 0 reloads).
+	const uint32_t loads_before = cp.loads;
+	cp.load                     = 0u;
+	cp.Run(slice2);
+	Check(cp.shadow == 0u && cp.loads == loads_before, "uncontended back-to-back slice skips all LOAD_*_REGs in hardware");
+}
+
 int main() {
 	// The cases count the packets a DCB turns into; the preamble's start values (PIXEL_PIPE_STAT_CONTROL,
 	// the CP draw state) are board settings with their own switches, left out here.
@@ -7349,6 +7538,9 @@ int main() {
 	TestMemSemaphoreTranslated();
 	TestCondExecThroughFlatten();
 	TestAuditIbUnchanged();
+	TestSplitDcbChunks();
+	TestBeforeRewindWaitHook();
+	TestCpShadowSlicedStream();
 	std::puts("NativeGpuPm4TranslatorTests: all passed");
 	return 0;
 }
