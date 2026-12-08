@@ -37,7 +37,7 @@ constexpr float    kSilent         = 1.0f / 1024;
 bool Enabled() {
 	static const bool on = [] {
 		const char* v = SDL_getenv("KYTY_STEAM_GRIP_HAPTICS");
-		return v != nullptr && v[0] == '1' && v[1] == '\0';
+		return v == nullptr || v[0] != '0';
 	}();
 	return on;
 }
@@ -152,6 +152,7 @@ int OpenActiveNode(const std::vector<HidNode>& nodes, std::string* path) {
 
 struct Grip {
 	int         controller = -1;
+	std::string path; // its hidraw node: SDL's path for the pad, or "" (found in the sender by input activity)
 	uint16_t    pid        = 0;
 	int         rate       = 0; // 8000 (USB) or 4000 (dongle)
 	uint8_t     format     = 0; // 8 or 9
@@ -180,10 +181,18 @@ void Mode(int fd, uint8_t op, uint8_t format) { // 0x86 [id, op, channel, format
 	}
 }
 
-void SenderLoop(Grip* g) {
+void SenderLoop(Grip* g, std::vector<std::string> taken) {
 	pthread_setname_np(pthread_self(), "kyty-steam-grip");
-	std::string path;
-	const int   fd = OpenActiveNode(GripNodes(g->pid), &path);
+	std::string path = g->path;
+	int         fd   = -1;
+	if (!path.empty()) {
+		fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+	} else {
+		// SDL named no hidraw node: one of this product's nodes no other grip has, by input activity.
+		auto nodes = GripNodes(g->pid);
+		std::erase_if(nodes, [&](const HidNode& n) { return std::find(taken.begin(), taken.end(), n.path) != taken.end(); });
+		fd = OpenActiveNode(nodes, &path);
+	}
 	if (fd < 0) {
 		std::fprintf(stderr, "SteamGrip: controller %d: no Steam Controller (2026) hidraw node with report 0x88 that sends input; "
 		                     "rumble motors instead\n", g->controller);
@@ -253,6 +262,26 @@ void SenderLoop(Grip* g) {
 	             static_cast<unsigned long long>(sent), static_cast<unsigned long long>(dropped_writes));
 }
 
+// Whether `path` is a hidraw node of Steam Controller (2026) product `pid` with output report 0x88.
+bool IsGripNode(const char* path, uint16_t pid) {
+	if (path == nullptr || std::strncmp(path, "/dev/hidraw", 11) != 0) {
+		return false;
+	}
+	for (const auto& n: GripNodes(pid)) {
+		if (n.path == path) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void StopLocked(std::unique_ptr<Grip>& g) { // caller holds g_mutex
+	g->running = false;
+	if (g->thread.joinable()) {
+		g->thread.join();
+	}
+}
+
 } // namespace
 
 bool Claims(int controller) {
@@ -263,39 +292,47 @@ bool Claims(int controller) {
 	if (auto it = g_grips.find(controller); it != g_grips.end()) {
 		return !it->second->failed.load();
 	}
-	if (auto it = g_claims.find(controller); it != g_claims.end() && !it->second) {
-		return false;
+	if (auto it = g_claims.find(controller); it != g_claims.end()) {
+		return false; // asked before: not a Steam Controller (2026), or its grip sender stopped
 	}
 	const auto     id      = static_cast<SDL_JoystickID>(controller);
 	const uint16_t vendor  = SDL_GetGamepadVendorForID(id);
 	const uint16_t product = SDL_GetGamepadProductForID(id);
 	const bool     triton  = vendor == kValve && (product == kTritonUsb || product == kTritonDongle);
-	if (g_claims.find(controller) == g_claims.end()) {
-		const char* name = SDL_GetGamepadNameForID(id);
-		std::fprintf(stderr, "SteamGrip: controller %d is %04X:%04X (%s, type %d)%s\n", controller, vendor, product,
-		             name != nullptr ? name : "?", static_cast<int>(SDL_GetGamepadTypeForID(id)),
-		             triton ? ": a Steam Controller (2026), its grips take the haptics"
-		                    : ": not a Steam Controller (2026) by USB or dongle, unchanged");
-	}
+	const char*    name    = SDL_GetGamepadNameForID(id);
+	const char*    sdlpath = SDL_GetGamepadPathForID(id);
+	std::fprintf(stderr, "SteamGrip: controller %d is %04X:%04X (%s, type %d, %s)%s\n", controller, vendor, product,
+	             name != nullptr ? name : "?", static_cast<int>(SDL_GetGamepadTypeForID(id)), sdlpath != nullptr ? sdlpath : "no path",
+	             triton ? ": a Steam Controller (2026), its grips take the haptics"
+	                    : ": not a Steam Controller (2026) by USB or dongle, unchanged");
 	g_claims[controller] = triton;
 	if (!triton) {
 		return false;
 	}
-	// One grip sender at a time: a controller that reconnected has a new id, the old sender goes.
-	for (auto& [id, old]: g_grips) {
-		old->running = false;
-		if (old->thread.joinable()) {
-			old->thread.join();
+	// Each Steam Controller has its own grip sender on its own node. A sender whose pad SDL no longer has (it was
+	// unplugged or reconnected under a new id) or that holds this pad's node goes first.
+	const std::string path = IsGripNode(sdlpath, product) ? std::string(sdlpath) : std::string();
+	std::vector<std::string> taken;
+	for (auto it = g_grips.begin(); it != g_grips.end();) {
+		const bool gone = SDL_GetGamepadNameForID(static_cast<SDL_JoystickID>(it->first)) == nullptr;
+		if (gone || (!path.empty() && it->second->path == path)) {
+			StopLocked(it->second);
+			it = g_grips.erase(it);
+			continue;
 		}
+		if (!it->second->path.empty()) {
+			taken.push_back(it->second->path);
+		}
+		++it;
 	}
-	g_grips.clear();
 	auto g        = std::make_unique<Grip>();
 	g->controller = controller;
+	g->path       = path;
 	g->pid        = product;
 	g->rate       = product == kTritonUsb ? 8000 : 4000;
 	g->format     = product == kTritonUsb ? 8 : 9;
 	g->running    = true;
-	g->thread     = std::thread(SenderLoop, g.get());
+	g->thread     = std::thread(SenderLoop, g.get(), std::move(taken));
 	g_grips.emplace(controller, std::move(g));
 	return true;
 }
@@ -359,10 +396,7 @@ bool Busy(int controller) {
 void Shutdown() {
 	std::lock_guard lock(g_mutex);
 	for (auto& [id, g]: g_grips) {
-		g->running = false;
-		if (g->thread.joinable()) {
-			g->thread.join();
-		}
+		StopLocked(g);
 	}
 	g_grips.clear();
 	g_claims.clear();

@@ -3,11 +3,12 @@
 
 #include <cstdint>
 
-// KYTY_STEAM_GRIP_HAPTICS=1: a title's DualSense haptics (the pad's vibration audio port) play on the grip actuators
-// of a Steam Controller (2026) as PCM, instead of being reduced to the rumble motors. Off by default.
-// Only for a pad SDL reports as 28DE:1302 (USB) or 28DE:1304 (wireless dongle), with a hidraw node of that
-// controller that has output report 0x88 and sends input. Bluetooth (28DE:1303) is not measured on Linux and keeps
-// the rumble. Protocol (reports 0x86 / 0x88, mu-law, 31 samples per grip, rates) from RenHDrum's research
+// A title's DualSense haptics (the pad's vibration audio port) play on the grip actuators of a Steam Controller (2026)
+// as PCM, instead of being reduced to the rumble motors. On by default; KYTY_STEAM_GRIP_HAPTICS=0 turns it off.
+// Only for a pad SDL reports as 28DE:1302 (USB) or 28DE:1304 (wireless dongle), on that pad's own hidraw node (SDL's
+// path for it, checked for the ids and output report 0x88), so with several Steam Controllers each plays its own.
+// Bluetooth (28DE:1303) is not measured on Linux and keeps the rumble. Protocol (reports 0x86 / 0x88, mu-law,
+// 31 samples per grip, rates) from RenHDrum's research
 // (docs/research/08-steam-controller-haptics.md, measured by iafx; LiveHaptics); the code is Kyty's own.
 namespace Libs::Controller::SteamGrip {
 
