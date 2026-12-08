@@ -13,6 +13,7 @@
 #include "common/threads.h"
 #include "kernel/pthread.h"
 #include "libs/dualSenseHaptics.h"
+#include "libs/steamGripHaptics.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "libs/padData.h"
@@ -997,6 +998,10 @@ void GameController::ApplyVibration() {
 	const auto scale       = duration != 0 ? GetSettingScale(Setting::VibrationIntensity) : 0.0f;
 	const auto large_motor = Scale(m_vibration[0], scale);
 	const auto small_motor = Scale(m_vibration[1], scale);
+	// A Steam Controller (2026) whose grips play this player's haptics: its rumble would fight them meanwhile.
+	if (m_active_id != HOST_INPUT_CONTROLLER_ID && SteamGrip::Busy(m_active_id)) {
+		return;
+	}
 	// The DualSense haptics backend drives a single pad, so only player 1 uses it.
 	if (m_player == 0 &&
 	    DualSenseHaptics::SetVibration(m_active_id, large_motor, small_motor, duration)) {
@@ -1311,6 +1316,14 @@ void ResetInputState() {
 
 int GetActiveControllerId() {
 	return g_players[0] != nullptr ? g_players[0]->GetActiveControllerId() : -1;
+}
+
+int GetActiveControllerIdForUser(int user_id) {
+	const int player = Config::GetPlayerFromUserId(user_id);
+	if (player <= 0 || player >= Config::MAX_PLAYERS || g_players[player] == nullptr) {
+		return GetActiveControllerId();
+	}
+	return g_players[player]->GetActiveControllerId();
 }
 
 bool IsPlayerConnected(int player) {

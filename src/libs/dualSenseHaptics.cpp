@@ -2,6 +2,7 @@
 
 #include "common/logging/log.h"
 #include "common/threads.h"
+#include "libs/controller.h"
 #include "libs/dualSenseBluetooth.h"
 #include "libs/steamGripHaptics.h"
 
@@ -410,6 +411,12 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 		return 0;
 	}
 	const bool is_dualsense = IsDualSenseId(controller);
+	// The DualSense backend drives one pad, player 1's. Another player's DualSense gets no haptic audio (a vibration port
+	// plays nowhere, a speaker port on the main output); before, it played on player 1's pad. Steam Controllers (2026)
+	// and the rumble of other pads follow their own player.
+	if (is_dualsense && controller != Controller::GetActiveControllerId()) {
+		return 0;
+	}
 	const bool bt_motors = is_dualsense && BluetoothHapticsOff() && IsWireless(controller);
 	if (bt_motors && !stream->motor_logged) {
 		stream->motor_logged = true;
