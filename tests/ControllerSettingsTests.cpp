@@ -117,6 +117,14 @@ bool SetVibration(int, uint8_t large_motor, uint8_t small_motor, uint32_t durati
 void Shutdown() {}
 } // namespace Libs::Controller::DualSenseHaptics
 
+// (bc250) No Steam Controller 2026 here: its grip haptics (steamGripHaptics.cpp) claim no pad.
+namespace Libs::Controller::SteamGrip {
+bool     Claims(int) { return false; }
+uint64_t Queue(int, const float*, uint32_t, uint32_t) { return 0; }
+bool     Busy(int) { return false; }
+void     Shutdown() {}
+} // namespace Libs::Controller::SteamGrip
+
 namespace Libs::LibKernel {
 uint64_t KYTY_SYSV_ABI KernelGetProcessTime() {
 	return now * 1000;
