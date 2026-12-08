@@ -3,6 +3,7 @@
 #include "common/logging/log.h"
 #include "common/threads.h"
 #include "libs/dualSenseBluetooth.h"
+#include "libs/steamGripHaptics.h"
 
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -420,6 +421,37 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 		stream->next_check = 0;
 		return 0;
 	}
+	// A Steam Controller (2026) (KYTY_STEAM_GRIP_HAPTICS=1, guarded by its USB ids): the haptics play on its grips.
+	if (!stream->speaker && !is_dualsense && SteamGrip::Claims(controller)) {
+		CloseDevice(stream);
+		stream->next_check = 0;
+		stream->buffer.assign(static_cast<size_t>(frames) * 2, 0.0f);
+		for (uint32_t frame = 0; frame < frames; frame++) {
+			for (uint32_t ch = 0; ch < 2; ch++) {
+				const auto src_ch = channels == 1 ? 0 : ch;
+				const auto index  = (static_cast<size_t>(first_frame) + frame) * channels + src_ch;
+				float      value  = is_float ? static_cast<const float*>(data)[index]
+				                             : static_cast<const int16_t*>(data)[index] / 32768.0f;
+				stream->stat.raw_sq[ch] += static_cast<double>(value) * value;
+				value *= volume[src_ch] / 32768.0f * gain * (gains != nullptr ? gains[src_ch] : 1.0f);
+				stream->stat.out_sq[ch] += static_cast<double>(value) * value;
+				stream->buffer[static_cast<size_t>(frame) * 2 + ch] = value;
+			}
+		}
+		const uint64_t queued_us = SteamGrip::Queue(controller, stream->buffer.data(), frames, stream->freq);
+		if (queued_us != 0) {
+			stream->stat.blocks++;
+			stream->stat.frames += frames;
+			stream->stat.channels  = channels;
+			stream->stat.volume[0] = volume[0];
+			stream->stat.volume[1] = volume[channels > 1 ? 1 : 0];
+			stream->stat.gain[0]   = gains != nullptr ? gains[0] : 1.0f;
+			stream->stat.gain[1]   = gains != nullptr ? gains[channels > 1 ? 1 : 0] : 1.0f;
+			stream->stat.scale     = gain;
+			StatLine(stream, controller, false);
+			return queued_us;
+		}
+	}
 	if (!stream->speaker && (!is_dualsense || bt_motors)) {
 		CloseDevice(stream);
 		stream->next_check = 0;
@@ -549,7 +581,8 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 
 bool SetVibration(int controller, uint8_t large_motor, uint8_t small_motor, uint32_t duration_ms) {
 	if (!IsDualSenseId(controller)) {
-		return false;
+		// The grips of a Steam Controller (2026) play the haptics: its rumble would fight them meanwhile.
+		return SteamGrip::Busy(controller);
 	}
 	Common::LockGuard lock(g_mutex);
 	SelectController(controller);
@@ -561,6 +594,7 @@ bool SetVibration(int controller, uint8_t large_motor, uint8_t small_motor, uint
 }
 
 void Shutdown() {
+	SteamGrip::Shutdown();
 	DualSenseBluetooth::Shutdown();
 	Common::LockGuard lock(g_mutex);
 	SelectController(-1);

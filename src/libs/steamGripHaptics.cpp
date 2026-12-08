@@ -1,0 +1,371 @@
+#include "libs/steamGripHaptics.h"
+
+#include <SDL3/SDL.h>
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <dirent.h>
+#include <fcntl.h>
+#include <memory>
+#include <pthread.h>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <time.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
+
+namespace Libs::Controller::SteamGrip {
+
+namespace {
+
+constexpr uint16_t kValve          = 0x28de;
+constexpr uint16_t kTritonUsb      = 0x1302;
+constexpr uint16_t kTritonDongle   = 0x1304;
+constexpr int      kSamples        = 31;     // per grip and report 0x88
+constexpr uint64_t kTailNs         = 100'000'000ULL; // keep sending this long after the last signal, then let it drain
+constexpr uint64_t kBusyMs         = 250;
+constexpr int      kMaxFailsInRow  = 100;
+constexpr size_t   kMaxBufferedMs  = 120;     // older samples are dropped: latency stays bounded
+constexpr float    kSilent         = 1.0f / 1024;
+
+bool Enabled() {
+	static const bool on = [] {
+		const char* v = SDL_getenv("KYTY_STEAM_GRIP_HAPTICS");
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
+	}();
+	return on;
+}
+
+float Gain() { // the grips are ~5 dB louder than a DualSense's actuators (iafx): -5 dB by default
+	static const float g = [] {
+		const char* v = SDL_getenv("KYTY_STEAM_GRIP_GAIN");
+		const float f = v != nullptr ? static_cast<float>(std::atof(v)) : 0.56f;
+		return std::clamp(f, 0.0f, 4.0f);
+	}();
+	return g;
+}
+
+uint8_t MulawEncode(float x) { // G.711 mu-law; 0.0 -> 0xff
+	x     = std::clamp(x, -1.0f, 1.0f);
+	int s = static_cast<int>(std::lrintf(x * 32767.0f));
+	const int sign = s < 0 ? 0x80 : 0;
+	s              = std::min(std::abs(s), 32635) + 0x84;
+	int exp        = 7;
+	for (int mask = 0x4000; (s & mask) == 0 && exp > 0; mask >>= 1) {
+		exp--;
+	}
+	const int mant = (s >> (exp + 3)) & 0x0f;
+	return static_cast<uint8_t>(~(sign | (exp << 4) | mant));
+}
+
+uint64_t NowNs() {
+	timespec t {};
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return static_cast<uint64_t>(t.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(t.tv_nsec);
+}
+
+struct HidNode {
+	std::string path;
+	uint16_t    pid = 0;
+};
+
+// The hidraw nodes of a Steam Controller (2026) with product `pid` whose report descriptor has report ID 0x88.
+std::vector<HidNode> GripNodes(uint16_t pid) {
+	std::vector<HidNode> out;
+	DIR*                 d = opendir("/sys/class/hidraw");
+	if (d == nullptr) {
+		return out;
+	}
+	while (const dirent* e = readdir(d)) {
+		if (std::strncmp(e->d_name, "hidraw", 6) != 0) {
+			continue;
+		}
+		const std::string sys = std::string("/sys/class/hidraw/") + e->d_name + "/device/";
+		unsigned          bus = 0, vid = 0, product = 0;
+		bool              ids = false;
+		if (FILE* f = std::fopen((sys + "uevent").c_str(), "re"); f != nullptr) {
+			char line[256];
+			while (std::fgets(line, sizeof(line), f) != nullptr) {
+				if (std::sscanf(line, "HID_ID=%x:%x:%x", &bus, &vid, &product) == 3) {
+					ids = true;
+					break;
+				}
+			}
+			std::fclose(f);
+		}
+		if (!ids || vid != kValve || product != pid) {
+			continue;
+		}
+		bool has88 = false;
+		if (FILE* f = std::fopen((sys + "report_descriptor").c_str(), "rbe"); f != nullptr) {
+			unsigned char desc[4096];
+			const size_t  len = std::fread(desc, 1, sizeof(desc), f);
+			std::fclose(f);
+			for (size_t i = 0; i + 1 < len; i++) {
+				has88 |= desc[i] == 0x85 && desc[i + 1] == 0x88; // Report ID (0x88)
+			}
+		}
+		if (has88) {
+			out.push_back({std::string("/dev/") + e->d_name, static_cast<uint16_t>(product)});
+		}
+	}
+	closedir(d);
+	return out;
+}
+
+// The dongle has one interface per controller slot: the one whose controller sends input reports.
+int OpenActiveNode(const std::vector<HidNode>& nodes, std::string* path) {
+	int best = -1, best_reports = 0;
+	for (const auto& n: nodes) {
+		const int fd = ::open(n.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		if (fd < 0) {
+			continue;
+		}
+		int            reports = 0;
+		unsigned char  buf[128];
+		const uint64_t end = NowNs() + 300'000'000ULL;
+		while (NowNs() < end) {
+			if (::read(fd, buf, sizeof(buf)) > 0) {
+				reports++;
+			} else {
+				usleep(2000);
+			}
+		}
+		::close(fd);
+		if (reports > best_reports) {
+			best_reports = reports;
+			best         = static_cast<int>(&n - nodes.data());
+		}
+	}
+	if (best < 0) {
+		return -1;
+	}
+	*path = nodes[best].path;
+	return ::open(path->c_str(), O_RDWR | O_CLOEXEC);
+}
+
+struct Grip {
+	int         controller = -1;
+	uint16_t    pid        = 0;
+	int         rate       = 0; // 8000 (USB) or 4000 (dongle)
+	uint8_t     format     = 0; // 8 or 9
+	std::thread thread;
+	std::atomic<bool>     running {false};
+	std::atomic<bool>     failed {false};
+	std::atomic<uint64_t> last_signal_ms {0};
+	std::mutex            mutex; // the sample queue and the resampler
+	std::deque<float>     left, right;
+	double                pos = 0.0, acc[2] = {0.0, 0.0};
+	int                   acc_n = 0;
+};
+
+std::mutex                                       g_mutex;
+std::unordered_map<int, bool>                    g_claims; // controller id -> Steam Controller (2026) by SDL's ids
+std::unordered_map<int, std::unique_ptr<Grip>>   g_grips;
+
+bool WriteReport(int fd, const uint8_t* r, size_t len) {
+	return ::write(fd, r, len) == static_cast<ssize_t>(len);
+}
+
+void Mode(int fd, uint8_t op, uint8_t format) { // 0x86 [id, op, channel, format]: grip channels 2 and 5; op 2 on, 1 off
+	for (const uint8_t ch: {uint8_t {2}, uint8_t {5}}) {
+		const uint8_t r[4] = {0x86, op, ch, format};
+		(void)WriteReport(fd, r, sizeof(r));
+	}
+}
+
+void SenderLoop(Grip* g) {
+	pthread_setname_np(pthread_self(), "kyty-steam-grip");
+	std::string path;
+	const int   fd = OpenActiveNode(GripNodes(g->pid), &path);
+	if (fd < 0) {
+		std::fprintf(stderr, "SteamGrip: controller %d: no Steam Controller (2026) hidraw node with report 0x88 that sends input; "
+		                     "rumble motors instead\n", g->controller);
+		g->failed = true;
+		return;
+	}
+	Mode(fd, 1, 0);
+	usleep(10'000);
+	Mode(fd, 2, g->format);
+	usleep(200'000); // the controller needs a moment after switching PCM mode on
+	std::fprintf(stderr, "SteamGrip: controller %d: haptics play on the grips (%s, 28DE:%04X, mu-law %d Hz, gain %.2f)\n",
+	             g->controller, path.c_str(), g->pid, g->rate, static_cast<double>(Gain()));
+	const uint64_t period_ns   = static_cast<uint64_t>(1e9 * kSamples / g->rate);
+	uint64_t       next        = NowNs();
+	uint64_t       last_signal = 0;
+	int            fails       = 0;
+	uint64_t       sent = 0, dropped_writes = 0;
+	while (g->running.load(std::memory_order_acquire)) {
+		next += period_ns;
+		uint8_t r[64] = {0x88, static_cast<uint8_t>(kSamples)};
+		bool    signal = false;
+		{
+			std::lock_guard lock(g->mutex);
+			for (int i = 0; i < kSamples; i++) {
+				float l = 0.0f, rr = 0.0f;
+				if (!g->left.empty()) {
+					l  = g->left.front();
+					rr = g->right.front();
+					g->left.pop_front();
+					g->right.pop_front();
+				}
+				signal |= std::fabs(l) > kSilent || std::fabs(rr) > kSilent;
+				r[2 + i]            = MulawEncode(l);
+				r[2 + kSamples + i] = MulawEncode(rr);
+			}
+		}
+		const uint64_t now = NowNs();
+		if (signal) {
+			last_signal = now;
+		}
+		// Nothing on the wire after the tail: the controller's ~80 ms buffer drains and latency does not build up.
+		if (last_signal != 0 && now - last_signal < kTailNs) {
+			if (WriteReport(fd, r, sizeof(r))) {
+				fails = 0;
+				sent++;
+			} else if (++fails >= kMaxFailsInRow) {
+				std::fprintf(stderr, "SteamGrip: controller %d: %d writes in a row failed (%s); rumble motors instead\n",
+				             g->controller, fails, std::strerror(errno));
+				g->failed = true;
+				break;
+			} else {
+				dropped_writes++;
+			}
+		}
+		const uint64_t after = NowNs();
+		if (next > after) {
+			const timespec ts {static_cast<time_t>(next / 1'000'000'000ULL), static_cast<long>(next % 1'000'000'000ULL)};
+			clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
+		} else if (after - next > 100'000'000ULL) {
+			next = after; // stalled: resync instead of bursting
+		}
+	}
+	Mode(fd, 1, g->format);
+	Mode(fd, 1, 0);
+	::close(fd);
+	std::fprintf(stderr, "SteamGrip: controller %d: stopped, %llu reports sent, %llu writes failed\n", g->controller,
+	             static_cast<unsigned long long>(sent), static_cast<unsigned long long>(dropped_writes));
+}
+
+} // namespace
+
+bool Claims(int controller) {
+	if (!Enabled() || controller < 0) {
+		return false;
+	}
+	std::lock_guard lock(g_mutex);
+	if (auto it = g_grips.find(controller); it != g_grips.end()) {
+		return !it->second->failed.load();
+	}
+	if (auto it = g_claims.find(controller); it != g_claims.end() && !it->second) {
+		return false;
+	}
+	const auto     id      = static_cast<SDL_JoystickID>(controller);
+	const uint16_t vendor  = SDL_GetGamepadVendorForID(id);
+	const uint16_t product = SDL_GetGamepadProductForID(id);
+	const bool     triton  = vendor == kValve && (product == kTritonUsb || product == kTritonDongle);
+	if (g_claims.find(controller) == g_claims.end()) {
+		const char* name = SDL_GetGamepadNameForID(id);
+		std::fprintf(stderr, "SteamGrip: controller %d is %04X:%04X (%s, type %d)%s\n", controller, vendor, product,
+		             name != nullptr ? name : "?", static_cast<int>(SDL_GetGamepadTypeForID(id)),
+		             triton ? ": a Steam Controller (2026), its grips take the haptics"
+		                    : ": not a Steam Controller (2026) by USB or dongle, unchanged");
+	}
+	g_claims[controller] = triton;
+	if (!triton) {
+		return false;
+	}
+	// One grip sender at a time: a controller that reconnected has a new id, the old sender goes.
+	for (auto& [id, old]: g_grips) {
+		old->running = false;
+		if (old->thread.joinable()) {
+			old->thread.join();
+		}
+	}
+	g_grips.clear();
+	auto g        = std::make_unique<Grip>();
+	g->controller = controller;
+	g->pid        = product;
+	g->rate       = product == kTritonUsb ? 8000 : 4000;
+	g->format     = product == kTritonUsb ? 8 : 9;
+	g->running    = true;
+	g->thread     = std::thread(SenderLoop, g.get());
+	g_grips.emplace(controller, std::move(g));
+	return true;
+}
+
+uint64_t Queue(int controller, const float* stereo, uint32_t frames, uint32_t freq) {
+	if (stereo == nullptr || frames == 0 || freq == 0) {
+		return 0;
+	}
+	Grip* g = nullptr;
+	{
+		std::lock_guard lock(g_mutex);
+		auto            it = g_grips.find(controller);
+		if (it == g_grips.end() || it->second->failed.load()) {
+			return 0;
+		}
+		g = it->second.get();
+	}
+	const float gain   = Gain();
+	bool        signal = false;
+	{
+		std::lock_guard lock(g->mutex);
+		// Box decimation to the grip rate: the mean of the input frames behind each output sample.
+		for (uint32_t f = 0; f < frames; f++) {
+			g->acc[0] += stereo[2 * f];
+			g->acc[1] += stereo[2 * f + 1];
+			g->acc_n++;
+			g->pos += g->rate;
+			if (g->pos >= freq) {
+				g->pos -= freq;
+				const float l = static_cast<float>(g->acc[0] / g->acc_n) * gain;
+				const float r = static_cast<float>(g->acc[1] / g->acc_n) * gain;
+				g->left.push_back(std::isfinite(l) ? l : 0.0f);
+				g->right.push_back(std::isfinite(r) ? r : 0.0f);
+				signal |= std::fabs(l) > kSilent || std::fabs(r) > kSilent;
+				g->acc[0] = g->acc[1] = 0.0;
+				g->acc_n              = 0;
+			}
+		}
+		const size_t max = static_cast<size_t>(g->rate) * kMaxBufferedMs / 1000;
+		while (g->left.size() > max) {
+			g->left.pop_front();
+			g->right.pop_front();
+		}
+	}
+	if (signal) {
+		g->last_signal_ms.store(SDL_GetTicks(), std::memory_order_relaxed);
+	}
+	return static_cast<uint64_t>(frames) * 1'000'000ULL / freq;
+}
+
+bool Busy(int controller) {
+	std::lock_guard lock(g_mutex);
+	auto            it = g_grips.find(controller);
+	if (it == g_grips.end() || it->second->failed.load()) {
+		return false;
+	}
+	const uint64_t last = it->second->last_signal_ms.load(std::memory_order_relaxed);
+	return last != 0 && SDL_GetTicks() - last < kBusyMs;
+}
+
+void Shutdown() {
+	std::lock_guard lock(g_mutex);
+	for (auto& [id, g]: g_grips) {
+		g->running = false;
+		if (g->thread.joinable()) {
+			g->thread.join();
+		}
+	}
+	g_grips.clear();
+	g_claims.clear();
+}
+
+} // namespace Libs::Controller::SteamGrip
