@@ -82,6 +82,17 @@ void StatLine(Stream* stream, int controller, bool wireless) {
 	s.start_ms = now;
 }
 
+// KYTY_PAD_HAPTIC_RUMBLE=0: a pad without haptic audio (not a DualSense, not a Steam Controller (2026)) gets no rumble
+// made from the title's haptics; its normal vibration requests (scePadSetVibration) still rumble it. Some titles stream
+// a vehicle's engine through the haptics port, which then rumbles the pad without a break while driving.
+bool HapticRumbleOff() {
+	static const bool off = [] {
+		const char* v = SDL_getenv("KYTY_PAD_HAPTIC_RUMBLE");
+		return v != nullptr && v[0] == '0' && v[1] == '\0';
+	}();
+	return off;
+}
+
 bool BluetoothHapticsOff() {
 	static const bool off = [] {
 		const char* v = SDL_getenv("KYTY_DUALSENSE_BT_HAPTICS");
@@ -462,6 +473,9 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 	if (!stream->speaker && (!is_dualsense || bt_motors)) {
 		CloseDevice(stream);
 		stream->next_check = 0;
+		if (!is_dualsense && HapticRumbleOff()) {
+			return static_cast<uint64_t>(frames) * 1000000 / stream->freq;
+		}
 		// Non-DualSense pads have no haptic audio path: approximate it with the rumble motors.
 		float peak[2] = {0.0f, 0.0f};
 		for (uint32_t frame = 0; frame < frames; frame++) {
@@ -479,8 +493,10 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 		};
 		const uint16_t low  = to_motor(peak[0]);
 		const uint16_t high = to_motor(peak[1]);
-		if (bt_motors) {
-			// Nonzero values at most every MOTOR_MIN_MS (the newest block wins); one zero when it goes silent.
+		{
+			// Nonzero values at most every MOTOR_MIN_MS (the newest block wins); one zero when it goes silent. A rumble
+			// request per audio block (~200 a second) was more than an Xbox pad over Bluetooth takes: the requests
+			// queued up and played on after the title had closed (issue #18).
 			const auto now    = SDL_GetTicks();
 			const bool silent = low == 0 && high == 0;
 			const bool was_on = stream->motor_low != 0 || stream->motor_high != 0;
@@ -494,7 +510,7 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 		SDL_LockJoysticks();
 		if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(controller));
 		    pad != nullptr) {
-			(void) SDL_RumbleGamepad(pad, low, high, bt_motors ? 150 : 100);
+			(void) SDL_RumbleGamepad(pad, low, high, 150);
 		}
 		SDL_UnlockJoysticks();
 		return static_cast<uint64_t>(frames) * 1000000 / stream->freq;
