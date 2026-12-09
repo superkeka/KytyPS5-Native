@@ -123,6 +123,7 @@ bool     Claims(int) { return false; }
 uint64_t Queue(int, const float*, uint32_t, uint32_t) { return 0; }
 bool     Busy(int) { return false; }
 void     Shutdown() {}
+void     Forget(int) {}
 } // namespace Libs::Controller::SteamGrip
 
 namespace Libs::LibKernel {
