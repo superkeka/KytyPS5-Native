@@ -579,6 +579,12 @@ add_executable(save_data_memory_tests EXCLUDE_FROM_ALL
 target_link_libraries(save_data_memory_tests common fmt::fmt)
 target_include_directories(save_data_memory_tests PRIVATE ${inc_headers})
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	add_executable(save_data_transaction_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SaveDataTransactionTests.cpp")
+	target_link_libraries(save_data_transaction_tests common fmt::fmt)
+	target_include_directories(save_data_transaction_tests PRIVATE ${inc_headers})
+endif()
+
 add_executable(png_enc_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PngEncTests.cpp")
 target_link_libraries(png_enc_tests common fmt::fmt)
 target_include_directories(png_enc_tests PRIVATE ${inc_headers})
