@@ -2106,7 +2106,7 @@ static AprFile AprHostFd(uint32_t file_id, const std::filesystem::path& host_pat
 	if (auto it = fds.find(file_id); it != fds.end()) {
 		return it->second;
 	}
-	if (fds.size() >= 1024 || Common::IsArchivePath(host_path)) {
+	if (fds.size() >= 512 || Common::IsArchivePath(host_path)) {
 		return {};
 	}
 	AprFile f;
