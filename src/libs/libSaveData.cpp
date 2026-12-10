@@ -265,7 +265,7 @@ struct SaveDataBackup {
 };
 
 static constexpr uint32_t SAVE_DATA_UMOUNT_MODE_BACKUP_ASYNC = (1u << 16u);
-static constexpr uint32_t SAVE_DATA_UMOUNT_MODE_COMMIT       = 1u;      // SDK save_data_defs.h
+static constexpr uint32_t SAVE_DATA_UMOUNT_MODE_COMMIT       = 1u;
 static constexpr uint32_t SAVE_DATA_UMOUNT_MODE_CANCEL       = 1u << 1u;
 static constexpr uint32_t SAVE_DATA_COMMIT_MODE_BACKUP_ASYNC = 1u;
 
