@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <cstring>
 #include <deque>
 #include <dirent.h>
@@ -28,6 +29,7 @@ constexpr uint16_t kValve          = 0x28de;
 constexpr uint16_t kTritonUsb      = 0x1302;
 constexpr uint16_t kTritonDongle   = 0x1304;
 constexpr int      kSamples        = 31;     // per grip and report 0x88
+constexpr int      kMonoSamples    = 61;     // report 0x89 [0x89, 61, 2, 61 samples] (puck mono)
 constexpr uint64_t kTailNs         = 100'000'000ULL; // keep sending this long after the last signal, then let it drain
 constexpr uint64_t kBusyMs         = 250;
 constexpr uint64_t kModeRefreshNs  = 3'000'000'000ULL; // re-send 0x86 "on" this often while playing (RenHDrum 0.5.0)
@@ -64,6 +66,22 @@ bool IdleOff() {
 	return on;
 }
 
+// KYTY_STEAM_GRIP_PUCK_MONO=1: over the puck, one 8 kHz mono stream to both grips (report 0x89, 61 samples) instead of
+// 4 kHz stereo (0x88). Same report rate, twice the bandwidth, so speech keeps 1.8-3.6 kHz, where the grips are loudest
+// (measured with a mic 2026-12-10). The haptics are mixed to mono. (0x87 plays 63 samples per 62 sent: a 127 Hz buzz.)
+bool PuckMono() {
+	static const bool on = [] {
+		const char* v = SDL_getenv("KYTY_STEAM_GRIP_PUCK_MONO");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+
+double EnvNum(const char* name, double def, double lo, double hi) {
+	const char* v = SDL_getenv(name);
+	return v != nullptr ? std::clamp(std::atof(v), lo, hi) : def;
+}
+
 bool SpeakerOn() {
 	static const bool on = [] {
 		const char* v = SDL_getenv("KYTY_STEAM_GRIP_SPEAKER");
@@ -90,9 +108,10 @@ float SpeakerGain(uint16_t pid) {
 }
 
 // KYTY_STEAM_GRIP_SPEAKER_FILTER=0 turns the speech filter off. Default on: the grips are resonant actuators, so the speaker
-// port is shaped for them before it is resampled: high-pass 300 Hz (energy below it is buzz and shell rattle, not words),
-// +6 dB shelf from 1 kHz (the voice's consonants; the grips are strong around 800 Hz, iafx), a light compressor (quiet
-// syllables up, peaks no higher than before) and a low-pass at 0.45 x the grip rate against aliasing.
+// port is shaped for them before it is resampled: high-pass 300 Hz, 4th order (below it the grips make little sound),
+// +12 dB shelf from 1.2 kHz (measured with a mic: the grips are loudest at 1.2-2.6 kHz, 20-30 dB above the low range),
+// a light compressor (quiet syllables up, peaks no higher than before) and a low-pass at 0.45 x the grip rate.
+// Tunable: KYTY_STEAM_GRIP_SPEAKER_HP_HZ, _SHELF_HZ, _SHELF_DB.
 bool SpeakerFilter() {
 	static const bool on = [] {
 		const char* v = SDL_getenv("KYTY_STEAM_GRIP_SPEAKER_FILTER");
@@ -137,19 +156,24 @@ struct Biquad {
 
 struct SpeechFilter {
 	uint32_t fs = 0;
-	Biquad   hp, shelf, lp;
+	Biquad   hp, hp2, shelf, lp;
 	double   env = 0, att = 0, rel = 0;
 	void     Setup(uint32_t freq, int grip_rate) {
         fs = freq;
-        hp.HighPass(freq, 300.0, 0.707);
-        shelf.HighShelf(freq, 1000.0, 6.0);
+        // Defaults from the mic measurement: the grips are 20-30 dB weaker below ~1.1 kHz than at 1.2-2.6 kHz.
+        static const double hp_hz = EnvNum("KYTY_STEAM_GRIP_SPEAKER_HP_HZ", 300.0, 20.0, 2000.0);
+        static const double sh_hz = EnvNum("KYTY_STEAM_GRIP_SPEAKER_SHELF_HZ", 1200.0, 200.0, 3500.0);
+        static const double sh_db = EnvNum("KYTY_STEAM_GRIP_SPEAKER_SHELF_DB", 12.0, -12.0, 24.0);
+        hp.HighPass(freq, hp_hz, 0.707);
+        hp2.HighPass(freq, hp_hz, 0.707);
+        shelf.HighShelf(freq, sh_hz, sh_db);
         lp.LowPass(freq, std::min(0.45 * grip_rate, 0.45 * freq), 0.707);
         att = std::exp(-1.0 / (0.005 * freq)); // 5 ms
         rel = std::exp(-1.0 / (0.150 * freq)); // 150 ms
         env = 0;
 	}
 	double Run(double x) {
-		x = shelf.Run(hp.Run(x));
+		x = shelf.Run(hp2.Run(hp.Run(x)));
 		// Compressor: above -26 dBFS 4:1, +12 dB make-up (a peak at full scale stays at about 0.42).
 		const double level = std::fabs(x);
 		env                = level > env ? att * env + (1 - att) * level : rel * env + (1 - rel) * level;
@@ -264,6 +288,11 @@ struct Grip {
 	uint16_t    pid        = 0;
 	int         rate       = 0; // 8000 (USB) or 4000 (dongle)
 	uint8_t     format     = 0; // 8 or 9
+	bool        mono       = false; // puck at 8 kHz: one stream for both grips, report 0x89
+	FILE*       dump_spk   = nullptr; // KYTY_STEAM_GRIP_DUMP: the ports as Kyty received them (f32, interleaved stereo)
+	FILE*       dump_hap   = nullptr;
+	FILE*       dump_idx   = nullptr; // "<ms since start> <port> <frames> <Hz>" per chunk, to line the two up
+	uint64_t    dump_t0    = 0;
 	std::thread thread;
 	std::atomic<bool>     running {false};
 	std::atomic<bool>     failed {false};
@@ -288,11 +317,52 @@ bool WriteReport(int fd, const uint8_t* r, size_t len) {
 	return ::write(fd, r, len) == static_cast<ssize_t>(len);
 }
 
-void Mode(int fd, uint8_t op, uint8_t format) { // 0x86 [id, op, channel, format]: grip channels 2 and 5; op 2 on, 1 off
+// 0x86 [id, op, channel, format]: grip channels 2 and 5 (mono: only 2 = both grips); op 2 on, 1 off
+void Mode(int fd, uint8_t op, uint8_t format, bool mono = false) {
 	for (const uint8_t ch: {uint8_t {2}, uint8_t {5}}) {
+		if (mono && ch != 2) {
+			continue;
+		}
 		const uint8_t r[4] = {0x86, op, ch, format};
 		(void)WriteReport(fd, r, sizeof(r));
 	}
+}
+
+// KYTY_STEAM_GRIP_DUMP=<dir>: record what the game sends to the two ports, to replay it without the game.
+void DumpOpen(Grip* g) {
+	const char* dir = SDL_getenv("KYTY_STEAM_GRIP_DUMP");
+	if (dir == nullptr || dir[0] == '\0') {
+		return;
+	}
+	char       stamp[32];
+	const auto now = std::time(nullptr);
+	std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", std::localtime(&now));
+	const std::string base = std::string(dir) + "/kyty-grip-" + stamp + "-c" + std::to_string(g->controller);
+	g->dump_spk = std::fopen((base + "-speaker.f32").c_str(), "wb");
+	g->dump_hap = std::fopen((base + "-haptics.f32").c_str(), "wb");
+	g->dump_idx = std::fopen((base + ".idx").c_str(), "w");
+	g->dump_t0  = NowNs();
+	std::fprintf(stderr, "SteamGrip: controller %d: recording the speaker and haptics ports to %s-*\n", g->controller,
+	             base.c_str());
+}
+
+void DumpClose(Grip* g) {
+	for (FILE** f: {&g->dump_spk, &g->dump_hap, &g->dump_idx}) {
+		if (*f != nullptr) {
+			std::fclose(*f);
+			*f = nullptr;
+		}
+	}
+}
+
+void DumpChunk(Grip* g, bool speaker, const float* stereo, uint32_t frames, uint32_t freq) { // caller holds g->mutex
+	FILE* f = speaker ? g->dump_spk : g->dump_hap;
+	if (f == nullptr) {
+		return;
+	}
+	std::fwrite(stereo, sizeof(float) * 2, frames, f);
+	std::fprintf(g->dump_idx, "%llu %s %u %u\n", static_cast<unsigned long long>((NowNs() - g->dump_t0) / 1'000'000ULL),
+	             speaker ? "speaker" : "haptics", frames, freq);
 }
 
 void SenderLoop(Grip* g, std::vector<std::string> taken) {
@@ -315,11 +385,12 @@ void SenderLoop(Grip* g, std::vector<std::string> taken) {
 	}
 	Mode(fd, 1, 0);
 	usleep(10'000);
-	Mode(fd, 2, g->format);
+	Mode(fd, 2, g->format, g->mono);
 	usleep(200'000); // the controller needs a moment after switching PCM mode on
-	std::fprintf(stderr, "SteamGrip: controller %d: haptics play on the grips (%s, 28DE:%04X, mu-law %d Hz, gain %.2f)\n",
-	             g->controller, path.c_str(), g->pid, g->rate, static_cast<double>(Gain()));
-	const uint64_t period_ns   = static_cast<uint64_t>(1e9 * kSamples / g->rate);
+	std::fprintf(stderr, "SteamGrip: controller %d: haptics play on the grips (%s, 28DE:%04X, mu-law %d Hz %s, gain %.2f)\n",
+	             g->controller, path.c_str(), g->pid, g->rate, g->mono ? "mono 0x89" : "stereo 0x88", static_cast<double>(Gain()));
+	const int      per         = g->mono ? kMonoSamples : kSamples;
+	const uint64_t period_ns   = static_cast<uint64_t>(1e9 * per / g->rate);
 	uint64_t       next        = NowNs();
 	uint64_t       last_signal = 0;
 	int            fails       = 0;
@@ -330,6 +401,11 @@ void SenderLoop(Grip* g, std::vector<std::string> taken) {
 	while (g->running.load(std::memory_order_acquire)) {
 		next += period_ns;
 		uint8_t r[64] = {0x88, static_cast<uint8_t>(kSamples)};
+		if (g->mono) { // 0x89 [length][target 2 = both grips][samples]
+			r[0] = 0x89;
+			r[1] = static_cast<uint8_t>(kMonoSamples);
+			r[2] = 2;
+		}
 		bool    signal = false;
 		// The controller plays on its own clock and keeps what piles up: with an unbroken stream its delay grows
 		// ~18-20 ms per 10 min (iafx). One period without a report every 25 000 (samples kept for the next one).
@@ -342,8 +418,8 @@ void SenderLoop(Grip* g, std::vector<std::string> taken) {
 		}
 		{
 			std::lock_guard lock(g->mutex);
-			for (int i = 0; i < kSamples; i++) {
-				float l = 0.0f, rr = 0.0f;
+			for (int i = 0; i < per; i++) {
+				float l = 0.0f, rr = 0.0f, s = 0.0f;
 				if (!g->left.empty()) {
 					l  = g->left.front();
 					rr = g->right.front();
@@ -351,11 +427,17 @@ void SenderLoop(Grip* g, std::vector<std::string> taken) {
 					g->right.pop_front();
 				}
 				if (!g->speaker.empty()) { // the pad speaker, on both grips
-					const float s = g->speaker.front();
+					s = g->speaker.front();
 					g->speaker.pop_front();
-					l  = std::clamp(l + s, -1.0f, 1.0f);
-					rr = std::clamp(rr + s, -1.0f, 1.0f);
 				}
+				if (g->mono) { // both grips play one stream: the haptics mixed to mono, plus the speaker
+					const float m = std::clamp(0.5f * (l + rr) + s, -1.0f, 1.0f);
+					signal |= std::fabs(m) > kSilent;
+					r[3 + i] = MulawEncode(m);
+					continue;
+				}
+				l  = std::clamp(l + s, -1.0f, 1.0f);
+				rr = std::clamp(rr + s, -1.0f, 1.0f);
 				signal |= std::fabs(l) > kSilent || std::fabs(rr) > kSilent;
 				r[2 + i]            = MulawEncode(l);
 				r[2 + kSamples + i] = MulawEncode(rr);
@@ -370,7 +452,7 @@ void SenderLoop(Grip* g, std::vector<std::string> taken) {
 			// PCM mode back on after an idle "off"; while playing re-sent every 3 s and after a failed write, since a
 			// Steam client, a power cycle behind the dongle or a suspend can switch it off (RenHDrum 0.5.0).
 			if (!mode_on || fails > 0 || now - last_on >= kModeRefreshNs) {
-				Mode(fd, 2, g->format);
+				Mode(fd, 2, g->format, g->mono);
 				mode_on = true;
 				last_on = now;
 			}
@@ -389,7 +471,7 @@ void SenderLoop(Grip* g, std::vector<std::string> taken) {
 		} else {
 			continuous = 0;
 			if (mode_on && IdleOff()) {
-				Mode(fd, 1, g->format);
+				Mode(fd, 1, g->format, g->mono);
 				mode_on = false;
 				mode_offs++;
 			}
@@ -402,9 +484,13 @@ void SenderLoop(Grip* g, std::vector<std::string> taken) {
 			next = after; // stalled: resync instead of bursting
 		}
 	}
-	Mode(fd, 1, g->format);
+	Mode(fd, 1, g->format, g->mono);
 	Mode(fd, 1, 0);
 	::close(fd);
+	{
+		std::lock_guard lock(g->mutex);
+		DumpClose(g);
+	}
 	std::fprintf(stderr, "SteamGrip: controller %d: stopped, %llu reports sent, %llu writes failed, %llu idle offs, %llu drift skips\n",
 	             g->controller, static_cast<unsigned long long>(sent), static_cast<unsigned long long>(dropped_writes),
 	             static_cast<unsigned long long>(mode_offs), static_cast<unsigned long long>(drift_skips));
@@ -477,8 +563,10 @@ bool Claims(int controller) {
 	g->controller = controller;
 	g->path       = path;
 	g->pid        = product;
-	g->rate       = product == kTritonUsb ? 8000 : 4000;
-	g->format     = product == kTritonUsb ? 8 : 9;
+	g->mono       = product != kTritonUsb && PuckMono();
+	g->rate       = product == kTritonUsb || g->mono ? 8000 : 4000;
+	g->format     = product == kTritonUsb || g->mono ? 8 : 9;
+	DumpOpen(g.get());
 	g->running    = true;
 	g->thread     = std::thread(SenderLoop, g.get(), std::move(taken));
 	g_grips.emplace(controller, std::move(g));
@@ -517,6 +605,7 @@ uint64_t Queue(int controller, const float* stereo, uint32_t frames, uint32_t fr
 			             static_cast<double>(SpeakerGain(g->pid)), g->pid == kTritonUsb ? "USB" : "puck",
 			             static_cast<double>(gain), filter ? "on" : "off");
 		}
+		DumpChunk(g, true, stereo, frames, freq);
 		if (filter && g->spk_filter.fs != freq) {
 			g->spk_filter.Setup(freq, g->rate);
 		}
@@ -544,6 +633,7 @@ uint64_t Queue(int controller, const float* stereo, uint32_t frames, uint32_t fr
 	}
 	{
 		std::lock_guard lock(g->mutex);
+		DumpChunk(g, false, stereo, frames, freq);
 		// Box decimation to the grip rate: the mean of the input frames behind each output sample.
 		for (uint32_t f = 0; f < frames; f++) {
 			g->acc[0] += stereo[2 * f];
