@@ -198,7 +198,32 @@ KernelEventFlagPrivate::Result KernelEventFlagPrivate::Wait(uint64_t bits, WaitM
                                                             uint32_t* ptr_micros) {
 	const bool     infinitely = (ptr_micros == nullptr);
 	const uint32_t micros     = (infinitely ? 0 : *ptr_micros);
-	const auto     start      = std::chrono::steady_clock::now();
+
+	// Fast path: when no thread is queued in Wait and the bits already satisfy our condition,
+	// consume them atomically without taking m_mutex or reading steady_clock.
+	if (m_num_waiters.load(std::memory_order_acquire) == 0) {
+		uint64_t value = m_bits.load(std::memory_order_acquire);
+		while (Met(bits, wait_mode, value)) {
+			if (m_num_waiters.load(std::memory_order_acquire) != 0) {
+				break;
+			}
+			if (clear_mode == ClearMode::None) {
+				if (result != nullptr) {
+					*result = value;
+				}
+				return Result::Ok;
+			}
+			if (m_bits.compare_exchange_weak(value, Cleared(clear_mode, bits, value), std::memory_order_acq_rel,
+			                                 std::memory_order_acquire)) {
+				if (result != nullptr) {
+					*result = value;
+				}
+				return Result::Ok;
+			}
+		}
+	}
+
+	const auto start = infinitely ? std::chrono::steady_clock::time_point {} : std::chrono::steady_clock::now();
 
 	Waiter waiter {bits, wait_mode, clear_mode};
 
