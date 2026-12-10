@@ -51,6 +51,23 @@ float Gain() { // the grips are ~5 dB louder than a DualSense's actuators (iafx)
 	return g;
 }
 
+bool SpeakerOn() {
+	static const bool on = [] {
+		const char* v = SDL_getenv("KYTY_STEAM_GRIP_SPEAKER");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+
+float SpeakerGain() {
+	static const float g = [] {
+		const char* v = SDL_getenv("KYTY_STEAM_GRIP_SPEAKER_GAIN");
+		const float f = v != nullptr ? static_cast<float>(std::atof(v)) : 1.0f;
+		return std::clamp(f, 0.0f, 4.0f);
+	}();
+	return g;
+}
+
 uint8_t MulawEncode(float x) { // G.711 mu-law; 0.0 -> 0xff
 	x     = std::clamp(x, -1.0f, 1.0f);
 	int s = static_cast<int>(std::lrintf(x * 32767.0f));
@@ -164,6 +181,11 @@ struct Grip {
 	std::deque<float>     left, right;
 	double                pos = 0.0, acc[2] = {0.0, 0.0};
 	int                   acc_n = 0;
+	// The pad speaker port (KYTY_STEAM_GRIP_SPEAKER=1): its own queue and resampler, mixed in by the sender.
+	std::deque<float>     speaker;
+	double                spk_pos = 0.0, spk_acc = 0.0;
+	int                   spk_n = 0;
+	bool                  spk_logged = false;
 };
 
 std::mutex                                       g_mutex;
@@ -223,6 +245,12 @@ void SenderLoop(Grip* g, std::vector<std::string> taken) {
 					rr = g->right.front();
 					g->left.pop_front();
 					g->right.pop_front();
+				}
+				if (!g->speaker.empty()) { // the pad speaker, on both grips
+					const float s = g->speaker.front();
+					g->speaker.pop_front();
+					l  = std::clamp(l + s, -1.0f, 1.0f);
+					rr = std::clamp(rr + s, -1.0f, 1.0f);
 				}
 				signal |= std::fabs(l) > kSilent || std::fabs(rr) > kSilent;
 				r[2 + i]            = MulawEncode(l);
@@ -337,7 +365,11 @@ bool Claims(int controller) {
 	return true;
 }
 
-uint64_t Queue(int controller, const float* stereo, uint32_t frames, uint32_t freq) {
+bool SpeakerEnabled() {
+	return Enabled() && SpeakerOn();
+}
+
+uint64_t Queue(int controller, const float* stereo, uint32_t frames, uint32_t freq, bool speaker) {
 	if (stereo == nullptr || frames == 0 || freq == 0) {
 		return 0;
 	}
@@ -352,6 +384,35 @@ uint64_t Queue(int controller, const float* stereo, uint32_t frames, uint32_t fr
 	}
 	const float gain   = Gain();
 	bool        signal = false;
+	if (speaker) {
+		// Mono (the mean of both channels), box-decimated to the grip rate like the haptics, scaled by both gains.
+		// Its own last-signal time is not kept: Busy() (which holds the rumble back) stays about the haptics.
+		const float     spk_gain = gain * SpeakerGain();
+		std::lock_guard lock(g->mutex);
+		if (!g->spk_logged) {
+			g->spk_logged = true;
+			std::fprintf(stderr, "SteamGrip: controller %d: the pad speaker port plays on the grips too (%u Hz in, "
+			                     "speaker gain %.2f x grip gain %.2f)\n", g->controller, freq,
+			             static_cast<double>(SpeakerGain()), static_cast<double>(gain));
+		}
+		for (uint32_t f = 0; f < frames; f++) {
+			g->spk_acc += 0.5 * (static_cast<double>(stereo[2 * f]) + stereo[2 * f + 1]);
+			g->spk_n++;
+			g->spk_pos += g->rate;
+			if (g->spk_pos >= freq) {
+				g->spk_pos -= freq;
+				const float s = static_cast<float>(g->spk_acc / g->spk_n) * spk_gain;
+				g->speaker.push_back(std::isfinite(s) ? s : 0.0f);
+				g->spk_acc = 0.0;
+				g->spk_n   = 0;
+			}
+		}
+		const size_t max = static_cast<size_t>(g->rate) * kMaxBufferedMs / 1000;
+		while (g->speaker.size() > max) {
+			g->speaker.pop_front();
+		}
+		return static_cast<uint64_t>(frames) * 1'000'000ULL / freq;
+	}
 	{
 		std::lock_guard lock(g->mutex);
 		// Box decimation to the grip rate: the mean of the input frames behind each output sample.

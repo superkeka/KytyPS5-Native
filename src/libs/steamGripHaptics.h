@@ -15,8 +15,13 @@ namespace Libs::Controller::SteamGrip {
 // Whether `controller` (an SDL joystick instance id) is a Steam Controller (2026) whose grips take the haptics.
 bool Claims(int controller);
 // Queues `frames` stereo frames (left, right; already scaled by the title's volume) at `freq` Hz. Returns the
-// microseconds they cover, or 0 when the grips did not take them.
-uint64_t Queue(int controller, const float* stereo, uint32_t frames, uint32_t freq);
+// microseconds they cover, or 0 when the grips did not take them. `speaker`: the frames are the pad speaker port
+// (KYTY_STEAM_GRIP_SPEAKER=1), mixed with the haptics on both grips (mono) instead of replacing them.
+uint64_t Queue(int controller, const float* stereo, uint32_t frames, uint32_t freq, bool speaker = false);
+// KYTY_STEAM_GRIP_SPEAKER=1 (off by default): the pad speaker port (on PS5 the DualSense's speaker, e.g. radio
+// chatter) plays on the grips of a Steam Controller (2026), mixed with the haptics, instead of on the main output.
+// KYTY_STEAM_GRIP_SPEAKER_GAIN (default 1.0, 0 to 4) scales it on top of the grip gain.
+bool SpeakerEnabled();
 // Whether the grips played haptics in the last 250 ms (the pad's rumble motors are left alone meanwhile).
 bool Busy(int controller);
 void Shutdown();
