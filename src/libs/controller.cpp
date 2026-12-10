@@ -999,11 +999,14 @@ void GameController::ApplyVibration() {
 	const auto large_motor = Scale(m_vibration[0], scale);
 	const auto small_motor = Scale(m_vibration[1], scale);
 	// A Steam Controller (2026) whose grips play this player's haptics: its rumble would fight them meanwhile.
-	if (m_active_id != HOST_INPUT_CONTROLLER_ID && SteamGrip::Busy(m_active_id)) {
+	// A stop still goes through: held back, it was lost (the next stops return early in SetVibration), and the
+	// pad rumbled on for the rest of RUMBLE_DURATION_MS or until the title exited.
+	const bool grips_busy = m_active_id != HOST_INPUT_CONTROLLER_ID && SteamGrip::Busy(m_active_id);
+	if (grips_busy && (large_motor != 0 || small_motor != 0)) {
 		return;
 	}
 	// The DualSense haptics backend drives a single pad, so only player 1 uses it.
-	if (m_player == 0 &&
+	if (!grips_busy && m_player == 0 &&
 	    DualSenseHaptics::SetVibration(m_active_id, large_motor, small_motor, duration)) {
 		return;
 	}
