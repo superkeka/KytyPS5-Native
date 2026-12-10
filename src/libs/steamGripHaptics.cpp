@@ -30,6 +30,8 @@ constexpr uint16_t kTritonDongle   = 0x1304;
 constexpr int      kSamples        = 31;     // per grip and report 0x88
 constexpr uint64_t kTailNs         = 100'000'000ULL; // keep sending this long after the last signal, then let it drain
 constexpr uint64_t kBusyMs         = 250;
+constexpr uint64_t kModeRefreshNs  = 3'000'000'000ULL; // re-send 0x86 "on" this often while playing (RenHDrum 0.5.0)
+constexpr uint32_t kDriftSkipEvery = 25'000;            // continuous reports per skipped one: 40 ppm (iafx, RenHDrum#5)
 constexpr int      kMaxFailsInRow  = 100;
 constexpr size_t   kMaxBufferedMs  = 120;     // older samples are dropped: latency stays bounded
 constexpr float    kSilent         = 1.0f / 1024;
@@ -49,6 +51,17 @@ float Gain() { // the grips are ~5 dB louder than a DualSense's actuators (iafx)
 		return std::clamp(f, 0.0f, 4.0f);
 	}();
 	return g;
+}
+
+// KYTY_STEAM_GRIP_IDLE_OFF=0 keeps the old behaviour (PCM mode on for the whole session). Default: 0x86 "off" once the
+// tail after the last sound has passed, "on" again at the next sound. iafx (RenHDrum#5) once found the grips silent
+// across a full power loss after a long session with grip audio left on, until "off" was sent.
+bool IdleOff() {
+	static const bool on = [] {
+		const char* v = SDL_getenv("KYTY_STEAM_GRIP_IDLE_OFF");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
 }
 
 bool SpeakerOn() {
@@ -231,11 +244,23 @@ void SenderLoop(Grip* g, std::vector<std::string> taken) {
 	uint64_t       next        = NowNs();
 	uint64_t       last_signal = 0;
 	int            fails       = 0;
-	uint64_t       sent = 0, dropped_writes = 0;
+	uint64_t       sent = 0, dropped_writes = 0, mode_offs = 0, drift_skips = 0;
+	bool           mode_on    = true;
+	uint64_t       last_on    = NowNs();
+	uint32_t       continuous = 0; // reports written without a break
 	while (g->running.load(std::memory_order_acquire)) {
 		next += period_ns;
 		uint8_t r[64] = {0x88, static_cast<uint8_t>(kSamples)};
 		bool    signal = false;
+		// The controller plays on its own clock and keeps what piles up: with an unbroken stream its delay grows
+		// ~18-20 ms per 10 min (iafx). One period without a report every 25 000 (samples kept for the next one).
+		if (continuous >= kDriftSkipEvery) {
+			continuous = 0;
+			drift_skips++;
+			const timespec ts {static_cast<time_t>(next / 1'000'000'000ULL), static_cast<long>(next % 1'000'000'000ULL)};
+			clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
+			continue;
+		}
 		{
 			std::lock_guard lock(g->mutex);
 			for (int i = 0; i < kSamples; i++) {
@@ -263,9 +288,17 @@ void SenderLoop(Grip* g, std::vector<std::string> taken) {
 		}
 		// Nothing on the wire after the tail: the controller's ~80 ms buffer drains and latency does not build up.
 		if (last_signal != 0 && now - last_signal < kTailNs) {
+			// PCM mode back on after an idle "off"; while playing re-sent every 3 s and after a failed write, since a
+			// Steam client, a power cycle behind the dongle or a suspend can switch it off (RenHDrum 0.5.0).
+			if (!mode_on || fails > 0 || now - last_on >= kModeRefreshNs) {
+				Mode(fd, 2, g->format);
+				mode_on = true;
+				last_on = now;
+			}
 			if (WriteReport(fd, r, sizeof(r))) {
 				fails = 0;
 				sent++;
+				continuous++;
 			} else if (++fails >= kMaxFailsInRow) {
 				std::fprintf(stderr, "SteamGrip: controller %d: %d writes in a row failed (%s); rumble motors instead\n",
 				             g->controller, fails, std::strerror(errno));
@@ -273,6 +306,13 @@ void SenderLoop(Grip* g, std::vector<std::string> taken) {
 				break;
 			} else {
 				dropped_writes++;
+			}
+		} else {
+			continuous = 0;
+			if (mode_on && IdleOff()) {
+				Mode(fd, 1, g->format);
+				mode_on = false;
+				mode_offs++;
 			}
 		}
 		const uint64_t after = NowNs();
@@ -286,8 +326,9 @@ void SenderLoop(Grip* g, std::vector<std::string> taken) {
 	Mode(fd, 1, g->format);
 	Mode(fd, 1, 0);
 	::close(fd);
-	std::fprintf(stderr, "SteamGrip: controller %d: stopped, %llu reports sent, %llu writes failed\n", g->controller,
-	             static_cast<unsigned long long>(sent), static_cast<unsigned long long>(dropped_writes));
+	std::fprintf(stderr, "SteamGrip: controller %d: stopped, %llu reports sent, %llu writes failed, %llu idle offs, %llu drift skips\n",
+	             g->controller, static_cast<unsigned long long>(sent), static_cast<unsigned long long>(dropped_writes),
+	             static_cast<unsigned long long>(mode_offs), static_cast<unsigned long long>(drift_skips));
 }
 
 // Whether `path` is a hidraw node of Steam Controller (2026) product `pid` with output report 0x88.
