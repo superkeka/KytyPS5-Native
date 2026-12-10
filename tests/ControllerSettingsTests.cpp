@@ -118,10 +118,12 @@ void Shutdown() {}
 } // namespace Libs::Controller::DualSenseHaptics
 
 // (bc250) No Steam Controller 2026 here: its grip haptics (steamGripHaptics.cpp) claim no pad.
+bool grip_busy = false;
 namespace Libs::Controller::SteamGrip {
 bool     Claims(int) { return false; }
-uint64_t Queue(int, const float*, uint32_t, uint32_t) { return 0; }
-bool     Busy(int) { return false; }
+uint64_t Queue(int, const float*, uint32_t, uint32_t, bool) { return 0; }
+bool     SpeakerEnabled() { return false; }
+bool     Busy(int) { return grip_busy; }
 void     Shutdown() {}
 void     Forget(int) {}
 } // namespace Libs::Controller::SteamGrip
@@ -325,6 +327,25 @@ void TestGlobalControllerLevels() {
 		      "zero global vibration level did not mute motors");
 	}
 	Config::Load(Config::ConfigOptions {});
+}
+
+// While a Steam Controller's grips play haptics its rumble changes are held, but a running rumble is stopped (#23).
+void TestGripsBusyStopsRumble() {
+	Controller controller;
+	SetRumble(200, 100);
+	Check(rumble.back().large != 0, "rumble did not start");
+	grip_busy = true;
+	now += 100;
+	SetRumble(150, 100);
+	Check(rumble.back().large == 0 && rumble.back().small == 0, "busy grips did not stop the running rumble");
+	const auto calls = rumble.size();
+	SetRumble(0, 0);
+	SetRumble(120, 0);
+	Check(rumble.size() == calls, "busy grips let a rumble change through");
+	grip_busy = false;
+	now += 100;
+	SetRumble(0, 0);
+	Check(rumble.back().large == 0 && rumble.back().small == 0, "a stop did not reach idle grips' motors");
 }
 
 void TestVibrationLifetime() {
@@ -795,6 +816,7 @@ int main() {
 	TestGlobalControllerLevels();
 	// Each following test initializes another controller and requires strong defaults.
 	TestVibrationLifetime();
+	TestGripsBusyStopsRumble();
 	TestMaskedTriggersAndValidation();
 	TestIndependentOutputsAndPadSwitch();
 	TestMonoLedPadGetsNoLightBar();
