@@ -357,7 +357,7 @@ void DumpClose(Grip* g) {
 
 void DumpChunk(Grip* g, bool speaker, const float* stereo, uint32_t frames, uint32_t freq) { // caller holds g->mutex
 	FILE* f = speaker ? g->dump_spk : g->dump_hap;
-	if (f == nullptr) {
+	if (f == nullptr || g->dump_idx == nullptr) {
 		return;
 	}
 	std::fwrite(stereo, sizeof(float) * 2, frames, f);
