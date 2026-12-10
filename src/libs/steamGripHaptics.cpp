@@ -124,11 +124,11 @@ bool SpeakerFilter() {
 struct Biquad {
 	double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, x1 = 0, x2 = 0, y1 = 0, y2 = 0;
 	void   Set(double nb0, double nb1, double nb2, double a0, double na1, double na2) {
-        b0 = nb0 / a0;
-        b1 = nb1 / a0;
-        b2 = nb2 / a0;
-        a1 = na1 / a0;
-        a2 = na2 / a0;
+		b0 = nb0 / a0;
+		b1 = nb1 / a0;
+		b2 = nb2 / a0;
+		a1 = na1 / a0;
+		a2 = na2 / a0;
 	}
 	void HighPass(double fs, double f0, double q) {
 		const double w = 2 * M_PI * f0 / fs, c = std::cos(w), al = std::sin(w) / (2 * q);
@@ -159,18 +159,18 @@ struct SpeechFilter {
 	Biquad   hp, hp2, shelf, lp;
 	double   env = 0, att = 0, rel = 0;
 	void     Setup(uint32_t freq, int grip_rate) {
-        fs = freq;
-        // Defaults from the mic measurement: the grips are 20-30 dB weaker below ~1.1 kHz than at 1.2-2.6 kHz.
-        static const double hp_hz = EnvNum("KYTY_STEAM_GRIP_SPEAKER_HP_HZ", 300.0, 20.0, 2000.0);
-        static const double sh_hz = EnvNum("KYTY_STEAM_GRIP_SPEAKER_SHELF_HZ", 1200.0, 200.0, 3500.0);
-        static const double sh_db = EnvNum("KYTY_STEAM_GRIP_SPEAKER_SHELF_DB", 12.0, -12.0, 24.0);
-        hp.HighPass(freq, hp_hz, 0.707);
-        hp2.HighPass(freq, hp_hz, 0.707);
-        shelf.HighShelf(freq, sh_hz, sh_db);
-        lp.LowPass(freq, std::min(0.45 * grip_rate, 0.45 * freq), 0.707);
-        att = std::exp(-1.0 / (0.005 * freq)); // 5 ms
-        rel = std::exp(-1.0 / (0.150 * freq)); // 150 ms
-        env = 0;
+		fs = freq;
+		// Defaults from the mic measurement: the grips are 20-30 dB weaker below ~1.1 kHz than at 1.2-2.6 kHz.
+		static const double hp_hz = EnvNum("KYTY_STEAM_GRIP_SPEAKER_HP_HZ", 300.0, 20.0, 2000.0);
+		static const double sh_hz = EnvNum("KYTY_STEAM_GRIP_SPEAKER_SHELF_HZ", 1200.0, 200.0, 3500.0);
+		static const double sh_db = EnvNum("KYTY_STEAM_GRIP_SPEAKER_SHELF_DB", 12.0, -12.0, 24.0);
+		hp.HighPass(freq, hp_hz, 0.707);
+		hp2.HighPass(freq, hp_hz, 0.707);
+		shelf.HighShelf(freq, sh_hz, sh_db);
+		lp.LowPass(freq, std::min(0.45 * grip_rate, 0.45 * freq), 0.707);
+		att = std::exp(-1.0 / (0.005 * freq)); // 5 ms
+		rel = std::exp(-1.0 / (0.150 * freq)); // 150 ms
+		env = 0;
 	}
 	double Run(double x) {
 		x = shelf.Run(hp2.Run(hp.Run(x)));
