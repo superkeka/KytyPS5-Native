@@ -72,14 +72,92 @@ bool SpeakerOn() {
 	return on;
 }
 
-float SpeakerGain() {
-	static const float g = [] {
-		const char* v = SDL_getenv("KYTY_STEAM_GRIP_SPEAKER_GAIN");
-		const float f = v != nullptr ? static_cast<float>(std::atof(v)) : 1.0f;
-		return std::clamp(f, 0.0f, 4.0f);
-	}();
-	return g;
+// KYTY_STEAM_GRIP_SPEAKER_GAIN_PUCK / _USB, else KYTY_STEAM_GRIP_SPEAKER_GAIN, else 1.0 (0 to 4): the puck's 4 kHz loses
+// more of the voice than the cable's 8 kHz, so each can have its own level.
+float SpeakerGainFor(const char* name) {
+	const char* v = SDL_getenv(name);
+	if (v == nullptr) {
+		v = SDL_getenv("KYTY_STEAM_GRIP_SPEAKER_GAIN");
+	}
+	const float f = v != nullptr ? static_cast<float>(std::atof(v)) : 1.0f;
+	return std::clamp(f, 0.0f, 4.0f);
 }
+
+float SpeakerGain(uint16_t pid) {
+	static const float puck = SpeakerGainFor("KYTY_STEAM_GRIP_SPEAKER_GAIN_PUCK");
+	static const float usb  = SpeakerGainFor("KYTY_STEAM_GRIP_SPEAKER_GAIN_USB");
+	return pid == kTritonUsb ? usb : puck;
+}
+
+// KYTY_STEAM_GRIP_SPEAKER_FILTER=0 turns the speech filter off. Default on: the grips are resonant actuators, so the speaker
+// port is shaped for them before it is resampled: high-pass 300 Hz (energy below it is buzz and shell rattle, not words),
+// +6 dB shelf from 1 kHz (the voice's consonants; the grips are strong around 800 Hz, iafx), a light compressor (quiet
+// syllables up, peaks no higher than before) and a low-pass at 0.45 x the grip rate against aliasing.
+bool SpeakerFilter() {
+	static const bool on = [] {
+		const char* v = SDL_getenv("KYTY_STEAM_GRIP_SPEAKER_FILTER");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+
+// A biquad from the RBJ audio EQ cookbook (direct form I).
+struct Biquad {
+	double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+	void   Set(double nb0, double nb1, double nb2, double a0, double na1, double na2) {
+        b0 = nb0 / a0;
+        b1 = nb1 / a0;
+        b2 = nb2 / a0;
+        a1 = na1 / a0;
+        a2 = na2 / a0;
+	}
+	void HighPass(double fs, double f0, double q) {
+		const double w = 2 * M_PI * f0 / fs, c = std::cos(w), al = std::sin(w) / (2 * q);
+		Set((1 + c) / 2, -(1 + c), (1 + c) / 2, 1 + al, -2 * c, 1 - al);
+	}
+	void LowPass(double fs, double f0, double q) {
+		const double w = 2 * M_PI * f0 / fs, c = std::cos(w), al = std::sin(w) / (2 * q);
+		Set((1 - c) / 2, 1 - c, (1 - c) / 2, 1 + al, -2 * c, 1 - al);
+	}
+	void HighShelf(double fs, double f0, double db) {
+		const double A = std::pow(10.0, db / 40), w = 2 * M_PI * f0 / fs, c = std::cos(w);
+		const double al = std::sin(w) / 2 * std::sqrt(2.0), sa = 2 * std::sqrt(A) * al;
+		Set(A * ((A + 1) + (A - 1) * c + sa), -2 * A * ((A - 1) + (A + 1) * c), A * ((A + 1) + (A - 1) * c - sa),
+		    (A + 1) - (A - 1) * c + sa, 2 * ((A - 1) - (A + 1) * c), (A + 1) - (A - 1) * c - sa);
+	}
+	double Run(double x) {
+		const double y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+		x2             = x1;
+		x1             = x;
+		y2             = y1;
+		y1             = std::isfinite(y) ? y : 0.0;
+		return y1;
+	}
+};
+
+struct SpeechFilter {
+	uint32_t fs = 0;
+	Biquad   hp, shelf, lp;
+	double   env = 0, att = 0, rel = 0;
+	void     Setup(uint32_t freq, int grip_rate) {
+        fs = freq;
+        hp.HighPass(freq, 300.0, 0.707);
+        shelf.HighShelf(freq, 1000.0, 6.0);
+        lp.LowPass(freq, std::min(0.45 * grip_rate, 0.45 * freq), 0.707);
+        att = std::exp(-1.0 / (0.005 * freq)); // 5 ms
+        rel = std::exp(-1.0 / (0.150 * freq)); // 150 ms
+        env = 0;
+	}
+	double Run(double x) {
+		x = shelf.Run(hp.Run(x));
+		// Compressor: above -26 dBFS 4:1, +12 dB make-up (a peak at full scale stays at about 0.42).
+		const double level = std::fabs(x);
+		env                = level > env ? att * env + (1 - att) * level : rel * env + (1 - rel) * level;
+		constexpr double kThreshold = 0.05, kRatio = 4.0, kMakeup = 4.0;
+		const double     g          = env > kThreshold ? std::pow(kThreshold / env, 1.0 - 1.0 / kRatio) : 1.0;
+		return lp.Run(x * g * kMakeup);
+	}
+};
 
 uint8_t MulawEncode(float x) { // G.711 mu-law; 0.0 -> 0xff
 	x     = std::clamp(x, -1.0f, 1.0f);
@@ -199,6 +277,7 @@ struct Grip {
 	double                spk_pos = 0.0, spk_acc = 0.0;
 	int                   spk_n = 0;
 	bool                  spk_logged = false;
+	SpeechFilter          spk_filter;
 };
 
 std::mutex                                       g_mutex;
@@ -428,16 +507,25 @@ uint64_t Queue(int controller, const float* stereo, uint32_t frames, uint32_t fr
 	if (speaker) {
 		// Mono (the mean of both channels), box-decimated to the grip rate like the haptics, scaled by both gains.
 		// Its own last-signal time is not kept: Busy() (which holds the rumble back) stays about the haptics.
-		const float     spk_gain = gain * SpeakerGain();
+		const float     spk_gain = gain * SpeakerGain(g->pid);
+		const bool      filter   = SpeakerFilter();
 		std::lock_guard lock(g->mutex);
 		if (!g->spk_logged) {
 			g->spk_logged = true;
 			std::fprintf(stderr, "SteamGrip: controller %d: the pad speaker port plays on the grips too (%u Hz in, "
-			                     "speaker gain %.2f x grip gain %.2f)\n", g->controller, freq,
-			             static_cast<double>(SpeakerGain()), static_cast<double>(gain));
+			                     "speaker gain %.2f (%s) x grip gain %.2f, speech filter %s)\n", g->controller, freq,
+			             static_cast<double>(SpeakerGain(g->pid)), g->pid == kTritonUsb ? "USB" : "puck",
+			             static_cast<double>(gain), filter ? "on" : "off");
+		}
+		if (filter && g->spk_filter.fs != freq) {
+			g->spk_filter.Setup(freq, g->rate);
 		}
 		for (uint32_t f = 0; f < frames; f++) {
-			g->spk_acc += 0.5 * (static_cast<double>(stereo[2 * f]) + stereo[2 * f + 1]);
+			double mono = 0.5 * (static_cast<double>(stereo[2 * f]) + stereo[2 * f + 1]);
+			if (filter) {
+				mono = g->spk_filter.Run(mono);
+			}
+			g->spk_acc += mono;
 			g->spk_n++;
 			g->spk_pos += g->rate;
 			if (g->spk_pos >= freq) {
