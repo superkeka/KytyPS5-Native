@@ -211,7 +211,9 @@ static std::array<std::unique_ptr<GameController>, Config::MAX_PLAYERS> g_specia
 
 // KYTY_PAD_RECORD=<file>: every input event a player takes (buttons, axes, the right stick, the touch pad; not motion)
 // goes to the file as a line "<process time, us> <player> B <button> <down> | A <axis> <value> | R <x> <y> |
-// T <finger> <down> <x> <y>". KYTY_PAD_REPLAY=<file> feeds such a file back from PadInit on, each event at its
+// T <finger> <down> <x> <y>", and what the title sends back: "V <large> <small>" for a vibration request,
+// "E <trigger> <mode> <data, hex>" for a trigger effect and "S <left> <right>" when a trigger effect state changes
+// (replay skips these). KYTY_PAD_REPLAY=<file> feeds such a file back from PadInit on, each event at its
 // process time plus KYTY_PAD_REPLAY_SHIFT_MS, as host input next to the real pads: a run driven as it was recorded.
 // While KYTY_PAD_REPLAY plays, only its events reach the players: a connected pad's own events (an idle stick
 // reports its jitter hundreds of times a second) would overwrite the replayed axes and buttons.
@@ -987,6 +989,9 @@ void GameController::SetVibration(uint8_t large_motor, uint8_t small_motor) {
 		m_vibration_until = 0;
 		return;
 	}
+	if (m_vibration[0] != large_motor || m_vibration[1] != small_motor) {
+		PadRecord(m_player, "V %d %d", static_cast<int>(large_motor), static_cast<int>(small_motor));
+	}
 	m_vibration         = {large_motor, small_motor};
 	m_vibration_until   = (large_motor != 0 || small_motor != 0) ? (SDL_GetTicks() + RUMBLE_DURATION_MS) : 0;
 	m_vibration_nonzero = (large_motor != 0 || small_motor != 0);
@@ -1069,6 +1074,11 @@ bool GameController::SetTriggerEffect(const PadTriggerEffectParam& param) {
 		if ((param.trigger_mask & (1u << i)) != 0) {
 			m_trigger_effect.trigger_mask |= static_cast<uint8_t>(1u << i);
 			m_trigger_effect.command[i] = param.command[i];
+			char data[2 * sizeof(param.command[i].data) + 1];
+			for (size_t b = 0; b < sizeof(param.command[i].data); b++) {
+				std::snprintf(data + 2 * b, 3, "%02x", static_cast<unsigned>(param.command[i].data[b]));
+			}
+			PadRecord(m_player, "E %d %u %s", i, param.command[i].mode, data);
 		}
 	}
 	UpdateTriggerEffectState();
@@ -1083,10 +1093,14 @@ void GameController::GetTriggerEffectState(PadTriggerEffectStateInformation* inf
 void GameController::UpdateTriggerEffectState() {
 	// Track every input event so a weapon remains fired even when the game polls after release
 	// starts.
+	const auto before = m_trigger_state;
 	for (int i = 0; i < 2; i++) {
 		m_trigger_state.state[i] = TriggerEffectState(
 		    m_trigger_effect.command[i], m_state.axes[static_cast<int>(Axis::TriggerLeft) + i],
 		    m_trigger_state.state[i]);
+	}
+	if (before.state[0] != m_trigger_state.state[0] || before.state[1] != m_trigger_state.state[1]) {
+		PadRecord(m_player, "S %d %d", m_trigger_state.state[0], m_trigger_state.state[1]);
 	}
 }
 
