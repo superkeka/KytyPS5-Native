@@ -62,6 +62,12 @@ struct PadLightBarParam;
 struct PadTriggerEffectParam;
 struct PadTriggerEffectStateInformation;
 
+// A host trigger's travel (0..32767) as the pad's own byte: the top 8 of its 15 bits, so a value a pad reported as a
+// byte comes back as that byte, and a pad whose full pull stops one short of 32767 still reaches 255.
+inline int controller_get_trigger(int value) {
+	return value <= 0 ? 0 : value >= 32767 ? 255 : value >> 7;
+}
+
 inline int controller_get_axis(int min, int max, int value) {
 	int v = (255 * (value - min)) / (max - min);
 	if (v < 0) {

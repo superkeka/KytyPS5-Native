@@ -606,6 +606,19 @@ void TestDedicatedKeyboardOutputs() {
 	Config::Load(Config::ConfigOptions {});
 }
 
+void TestTriggerTravel() {
+	Check(controller_get_trigger(0) == 0 && controller_get_trigger(-5) == 0 && controller_get_trigger(127) == 0,
+	      "a trigger at rest is not zero");
+	Check(controller_get_trigger(128) == 1, "the first step of trigger travel is lost");
+	Check(controller_get_trigger(32766) == 255 && controller_get_trigger(32767) == 255 &&
+	          controller_get_trigger(40000) == 255,
+	      "a full pull does not reach 255");
+	for (int byte = 0; byte <= 255; byte++) {
+		// A pad's byte widened to 15 bits comes back as the same byte.
+		Check(controller_get_trigger((byte * 257) / 2) == byte, "a trigger byte changes on the way through");
+	}
+}
+
 void TestTriggerEffectState() {
 	Controller                       controller;
 	PadTriggerEffectStateInformation info {{-1, -1}};
@@ -820,6 +833,7 @@ int main() {
 	TestMaskedTriggersAndValidation();
 	TestIndependentOutputsAndPadSwitch();
 	TestMonoLedPadGetsNoLightBar();
+	TestTriggerTravel();
 	TestTriggerEffectState();
 	TestUnreadPressSurvivesStickBurst();
 	TestTouchWithoutClick();

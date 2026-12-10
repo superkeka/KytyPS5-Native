@@ -80,7 +80,7 @@ static bool ControllerAxisIsTrigger(int axis_id) {
 
 static int ControllerAxisValueFromSdl(int axis_id, int axis_value) {
 	return ControllerAxisIsTrigger(axis_id)
-	           ? Controller::controller_get_axis(0, SDL_JOYSTICK_AXIS_MAX, axis_value)
+	           ? Controller::controller_get_trigger(axis_value)
 	           : Controller::controller_get_axis(SDL_JOYSTICK_AXIS_MIN, SDL_JOYSTICK_AXIS_MAX,
 	                                             axis_value);
 }
