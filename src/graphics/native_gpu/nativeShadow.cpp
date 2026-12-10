@@ -8400,8 +8400,12 @@ private:
 		return std::getenv("KYTY_NATIVE_GPU_CHUNK_DW") == nullptr && EnvOn("KYTY_NATIVE_GPU_PRIMARY");
 	}();
 	static constexpr uint32_t kGuestChunkMin = 1024;
-	uint64_t                   m_chunks         = 0;
-	uint32_t                   m_chunk_refused  = 0;
+	uint64_t                                   m_chunks        = 0;
+	uint32_t                                   m_chunk_refused = 0;
+	std::vector<uint32_t>                      m_chunk_flat;
+	std::vector<SourcePiece>                   m_chunk_source;
+	std::vector<uint32_t>                      m_chunk_marks;
+	std::vector<std::pair<uint32_t, uint32_t>> m_chunk_bounds;
 	std::map<uint32_t, double> m_hold_since; // queue -> when its front piece was first found held
 	uint32_t                   m_stale_logged = 0;
 	struct Piece {
@@ -9029,11 +9033,14 @@ private:
 		// The AGR queue's buffers are cut the same way, each chunk a piece of its own with its preamble (its translator
 		// restores where a buffer starts): the stream is queue 0's.
 		const bool agr = job.queue == kGuestAgrQueue;
-		std::vector<uint32_t>     flat;
-		std::vector<SourcePiece> source;
+		auto& flat   = m_chunk_flat;
+		auto& source = m_chunk_source;
+		auto& marks  = m_chunk_marks;
+		flat.clear();
+		source.clear();
+		marks.clear();
 		std::span<const uint32_t> whole(job.buffer, job.size_dw);
 		std::string               why;
-		std::vector<uint32_t>     marks;
 		if (FlattenIndirectBuffers(whole, &flat, &why, &source, &marks)) {
 			whole = flat;
 		} else if (!why.empty()) {
@@ -9042,11 +9049,12 @@ private:
 			// longer match its source and the direct runs would run other memory (GT7 hung at once).
 			return false;
 		} else {
-			source = {SourcePiece {0, job.size_dw, reinterpret_cast<uint64_t>(job.buffer)}};
+			source.push_back(SourcePiece {0, job.size_dw, reinterpret_cast<uint64_t>(job.buffer)});
 		}
-		std::vector<std::pair<uint32_t, uint32_t>> chunks; // [begin, end) at packet boundaries
-		uint32_t                                   begin = 0, cond_until = 0;
-		size_t                                     next_mark = 0;
+		auto& chunks = m_chunk_bounds; // [begin, end) at packet boundaries
+		chunks.clear();
+		uint32_t begin = 0, cond_until = 0;
+		size_t   next_mark = 0;
 		for (uint32_t dw = 0; dw < whole.size();) {
 			const uint32_t header = whole[dw];
 			// The filler NOP (count 0x3fff), which libSceAgc writes too (AgcCbNop of one dword), is one dword.
