@@ -3567,15 +3567,18 @@ public:
 			// relay queue raises it for the gfx ring's (RelayIrq), and the tracker arms its mailbox
 			// (KfdEopEvent::Arm). KYTY_NATIVE_GPU_STOCK_IRQ=0 polls there instead.
 			if (KfdEopEvent::FromEveryRing() && !EnvIs("KYTY_NATIVE_GPU_STOCK_IRQ", "1")) {
-				m_irq_event = KfdEopEvent::Create(m_gem->KfdFd());
+				m_irq_event = m_irq_stock.OpenPatched(m_gem->KfdFd(), m_gem->KfdGpuId(), m_gem->DrmFd(),
+				                                      NativeSubmitter::kKfdSignalPageVa);
 			} else if (m_kfd_queues && !EnvIs("KYTY_NATIVE_GPU_STOCK_IRQ", "0") && m_submitter->CreateKfdRelay()) {
-				m_irq_event = m_irq_stock.Stock(m_gem->KfdFd());
+				m_irq_event = m_irq_stock.Stock(m_gem->KfdFd(), m_gem->KfdGpuId(), m_gem->DrmFd(),
+				                                NativeSubmitter::kKfdSignalPageVa);
 				m_irq_relay = m_irq_event != 0;
 			}
 			// A title's interrupts with context ids reach it through the EOP log (patched amdgpu), raised
 			// by the GPU where its graphics queue's releases run. KYTY_NATIVE_GPU_GUEST_IRQ=0 keeps them
 			// tracker points.
-			if (m_irq_event != 0 && !m_irq_relay && !EnvIs("KYTY_NATIVE_GPU_GUEST_IRQ", "0") && m_eop_log.Open(m_gem->KfdFd())) {
+			if (m_irq_event != 0 && !m_irq_relay && !EnvIs("KYTY_NATIVE_GPU_GUEST_IRQ", "0") &&
+			    m_eop_log.Open(m_gem->KfdFd(), m_irq_stock.SignalPage())) {
 				m_eop_log_open = true;
 				m_translator.SetGuestInterruptsOnGpu(true);
 				// bc250_gfx_eop_events=2: interrupts with context id 0 reach the log too (from inside an IB).

@@ -3220,6 +3220,9 @@ int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot) {
 			return KERNEL_ERROR_EAGAIN;
 		}
 	}
+#if KYTY_GEM_BACKING_SUPPORTED
+	Libs::Graphics::NativeGpu::GemBacking::DeferVaSync defer_va(GetGemBacking());
+#endif
 	const int result = ReplaceFixedRangeWithReserved(vaddr, size);
 	if (result != OK) {
 		std::lock_guard state(g_memory_state_mutex);
@@ -3227,9 +3230,6 @@ int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot) {
 		return result;
 	}
 	// The pieces map into the validated reservation.
-#if KYTY_GEM_BACKING_SUPPORTED
-	Libs::Graphics::NativeGpu::GemBacking::DeferVaSync defer_va(GetGemBacking());
-#endif
 	uint64_t mapped = 0;
 	for (const auto& [offset, length]: ranges) {
 		void* address = reinterpret_cast<void*>(vaddr + mapped);
