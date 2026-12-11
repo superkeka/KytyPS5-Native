@@ -5,6 +5,7 @@
 #include "kernel/pthread.h"
 #include "libs/audio.h"
 #include "libs/audio_internal.h"
+#include "libs/padPorts.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 
@@ -972,7 +973,12 @@ int KYTY_SYSV_ABI AudioOut2PortGetState(AudioOut2PortHandle port, AudioOut2PortS
 				case AUDIO_OUT_PORT_TYPE_VOICE:
 				case AUDIO_OUT_PORT_TYPE_PERSONAL: state->output = 0x40; break;
 				case AUDIO_OUT_PORT_TYPE_PADSPK:
-				case AUDIO_OUT_PORT_TYPE_VIBRATION: state->output = 4; break;
+				case AUDIO_OUT_PORT_TYPE_VIBRATION:
+					// Only a host DualSense has these ports. A DualShock 4 keeps the old main-output
+					// answer, so a title does not feed a pad speaker the DS4 cannot take: its Bluetooth
+					// output path backs up and its input stops (PPSA38500, DualShock 4 over Bluetooth).
+					state->output = Libs::Controller::ActiveControllerHasDualSensePorts() ? 4 : 1;
+					break;
 				case AUDIO_OUT_PORT_TYPE_AUX: state->output = 0x80; break;
 				default: state->output = 1; break;
 			}

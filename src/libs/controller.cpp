@@ -17,6 +17,7 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "libs/padData.h"
+#include "libs/padPorts.h"
 
 #include <algorithm>
 #include <array>
@@ -249,6 +250,8 @@ static std::vector<std::pair<int, int>> g_pad_players;
 static uint32_t g_keyboard_player = 0;
 
 static void RefreshPlayers();
+// Caller holds g_router_mutex.
+static void PublishPadPorts();
 static void StopHostPad(SDL_Gamepad* pad);
 
 // A mono LED cannot show the colour, and on Switch pads each write waits for the pad's reply.
@@ -1238,6 +1241,7 @@ static void RefreshPlayers() {
 	for (int player = 0; player < Config::MAX_PLAYERS; player++) {
 		g_players[player]->SetDevices(active[player]);
 	}
+	PublishPadPorts();
 }
 
 void Connect(int id) {
@@ -1350,6 +1354,21 @@ int GetActiveControllerIdForUser(int user_id) {
 		return GetActiveControllerId();
 	}
 	return g_players[player]->GetActiveControllerId();
+}
+
+// The DualSense haptics backend drives a single pad (player 1's), so the pad-speaker and vibration ports
+// answer for that pad: a DualShock 4 must not be advertised as having them (padPorts.h).
+// Caller holds g_router_mutex.
+static void PublishPadPorts() {
+	const int id = g_players[0] != nullptr ? g_players[0]->GetActiveControllerId() : -1;
+	bool      dualsense = false;
+	if (id >= 0 && id != HOST_INPUT_CONTROLLER_ID) {
+		SDL_LockJoysticks();
+		auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
+		dualsense = pad != nullptr && SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_PS5;
+		SDL_UnlockJoysticks();
+	}
+	SetActiveControllerHasDualSensePorts(dualsense);
 }
 
 bool IsPlayerConnected(int player) {
