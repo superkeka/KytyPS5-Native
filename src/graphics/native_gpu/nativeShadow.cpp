@@ -4605,11 +4605,11 @@ public:
 	// Once per process; a second caller returns when the first is done.
 	//
 	// StopMode::Watch (the hang watchdog, OnGpuFailure): the stop has to be done before amdgpu's gfx timer fires, as
-	// the PS5 kernel ends a hung title before anything else suffers. The KFD queues are destroyed on a thread of their
-	// own beside the gfx release (a queue with halted waves takes KFD about 4 s, sixteen of them were the 81 s of
-	// cp-shadow-hang-fatal), the release goes on until `deadline` (NowSecShadow seconds; 0: 2 s) and `each_round` runs
-	// after every round (the watchdog's wave kill). Exit mode keeps the order every title was verified with (KFD
-	// first), unless KYTY_NATIVE_GPU_STOP_KFD_PARALLEL=1. True when the gfx rings were idle at the end.
+	// the PS5 kernel ends a hung title before anything else suffers. The gfx release goes on until `deadline`
+	// (NowSecShadow seconds; 0: 2 s) and `each_round` runs after every round (the watchdog's wave kill). Exit mode
+	// keeps the order every title was verified with (KFD first), unless KYTY_NATIVE_GPU_STOP_KFD_PARALLEL=1. On a
+	// stall the KFD queues are left to process exit instead (see KYTY_NATIVE_GPU_STOP_SKIP_KFD below): destroying a
+	// hung queue here races the exit and frees its MQD twice. True when the gfx rings were idle at the end.
 	bool StopGpu(const char* why, StopMode mode = StopMode::Exit, double deadline = 0.0, const std::function<void()>& each_round = {}) {
 #if KYTY_GEM_BACKING_SUPPORTED
 		std::lock_guard<std::mutex> once(m_stop_mutex);
@@ -4637,9 +4637,24 @@ public:
 		*reinterpret_cast<volatile uint32_t*>(sc + kExitRunOffset)   = 0;
 		__sync_synchronize();
 		static const bool kfd_parallel_env = EnvOn("KYTY_NATIVE_GPU_STOP_KFD_PARALLEL");
-		const bool        kfd_parallel     = watch || kfd_parallel_env;
-		uint32_t          kfd              = 0;
-		if (kfd_parallel) {
+		// Whether to destroy the KFD queues here at all. A stalled queue's destroy takes KFD seconds, and the process
+		// exits long before it: the ioctl then frees the queue's MQD/GTT-SA without taking the queue off the process's
+		// list, and process exit frees it again in process_termination_nocpsch -> kfd_gtt_sa_free -> kfree, a slub
+		// double free that takes the kernel down ("kernel BUG at mm/slub.c", Comm: AjmWorker). On a stall the queues
+		// are left to process exit, which destroys each exactly once, the way any crashing process's queues go.
+		// KYTY_NATIVE_GPU_STOP_SKIP_KFD=1 skips the teardown on every stop, =0 never skips it; unset skips it only on a
+		// stall (watch).
+		static const char* kfd_skip_env = std::getenv("KYTY_NATIVE_GPU_STOP_SKIP_KFD");
+		const bool         skip_kfd =
+		    kfd_skip_env != nullptr && kfd_skip_env[0] != '\0' ? kfd_skip_env[0] == '1' : watch;
+		const bool kfd_parallel = !skip_kfd && (watch || kfd_parallel_env);
+		uint32_t   kfd          = 0;
+		if (skip_kfd) {
+			std::fprintf(stderr,
+			             "native shadow: stop: KFD queues left to process exit: a stalled queue's destroy ioctl frees "
+			             "its MQD twice at exit\n");
+			std::fflush(stderr);
+		} else if (kfd_parallel) {
 			// Process exit destroys whatever this thread has not got to yet, the same way.
 			NativeSubmitter* submitter = m_submitter;
 			std::thread([submitter, t0] {
@@ -4741,8 +4756,11 @@ public:
 		std::fprintf(stderr,
 		             "native shadow: stop (%s): %s%s, %u unfinished segments with GPU waits, %u guest waits released, rings %s after "
 		             "%.0f ms\n",
-		             why, kfd_parallel ? "KFD queues destroyed beside it" : (std::to_string(kfd) + " KFD queues destroyed in " +
-		                                                                     std::to_string(static_cast<int>((t_kfd - t0) * 1e3)) + " ms").c_str(),
+		             why, skip_kfd ? "KFD queues left to process exit"
+		                           : kfd_parallel ? "KFD queues destroyed beside it"
+		                                          : (std::to_string(kfd) + " KFD queues destroyed in " +
+		                                             std::to_string(static_cast<int>((t_kfd - t0) * 1e3)) + " ms")
+		                                                .c_str(),
 		             stream_ended ? ", stream chain ended" : "", unfinished, released, idle ? "idle" : "STILL BUSY",
 		             (NowSecShadow() - t0) * 1e3);
 		if (gl2_flush != 0) {
