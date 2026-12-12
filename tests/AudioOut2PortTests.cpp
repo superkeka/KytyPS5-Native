@@ -1,6 +1,7 @@
 #include "libs/audio.h"
 #include "libs/audio_internal.h"
 #include "libs/errno.h"
+#include "libs/padPorts.h"
 
 #include <algorithm>
 #include <array>
@@ -726,6 +727,48 @@ void TestAdvancedGrainsPlayOldestFirst() {
 	AudioOut2::AudioOut2ContextDestroy(context);
 }
 
+// AudioOut2PortGetState tells a title where a port plays. Only a DualSense has the pad speaker (3) and
+// vibration (6) ports; a DualShock 4 has neither, and a title that feeds them congests the pad's Bluetooth
+// output until its input stops (PPSA38500). So those two ports report output 4 only when the active pad is
+// a DualSense, and the main output otherwise.
+void TestPadPortsFollowTheActivePad() {
+	auto make = [](uint16_t port_type) {
+		PortParam param    = MakeParam();
+		param.port_type    = port_type;
+		return param;
+	};
+	for (const uint16_t pad_port: {uint16_t {3}, uint16_t {6}}) {
+		const auto context = CreateContext();
+		const auto port    = CreatePort(context, make(pad_port));
+
+		Libs::Controller::SetActiveControllerHasDualSensePorts(false);
+		PortState state {};
+		Check(AudioOut2::AudioOut2PortGetState(port, AsState(&state)) == OK,
+		      "pad port state without a DualSense failed");
+		Check(state.output == 1, "a pad port claimed a DualSense output without one");
+
+		Libs::Controller::SetActiveControllerHasDualSensePorts(true);
+		Check(AudioOut2::AudioOut2PortGetState(port, AsState(&state)) == OK,
+		      "pad port state with a DualSense failed");
+		Check(state.output == 4, "a pad port did not report the DualSense output");
+
+		Libs::Controller::SetActiveControllerHasDualSensePorts(false);
+		AudioOut2::AudioOut2PortDestroy(port);
+		AudioOut2::AudioOut2ContextDestroy(context);
+	}
+
+	// Ports that are not the pad's keep their own answers either way.
+	const auto context = CreateContext();
+	const auto main    = CreatePort(context, make(0));
+	Libs::Controller::SetActiveControllerHasDualSensePorts(true);
+	PortState state {};
+	Check(AudioOut2::AudioOut2PortGetState(main, AsState(&state)) == OK && state.output == 1,
+	      "the main output followed the pad");
+	Libs::Controller::SetActiveControllerHasDualSensePorts(false);
+	AudioOut2::AudioOut2PortDestroy(main);
+	AudioOut2::AudioOut2ContextDestroy(context);
+}
+
 void TestPortGainAndValidation() {
 	const auto context = CreateContext();
 	const auto port = CreatePort(context, MakeParam());
@@ -998,6 +1041,7 @@ int main() {
 	TestPcmCopiedBeforeScratchBufferReuse();
 	TestAdvancedGrainsPlayOldestFirst();
 	TestPortGainAndValidation();
+	TestPadPortsFollowTheActivePad();
 	TestObjectGainAndAmbisonics();
 	TestObjectBusRouting();
 	TestBlockedPushOnlyHoldsItsContext();
