@@ -1908,8 +1908,14 @@ private:
 			auto queue = std::find_if(m_pieces.begin(), m_pieces.end(), [](const auto& pieces) { return !pieces.empty(); });
 			if (queue == m_pieces.end()) {
 				const auto moved = [&] { return stop.stop_requested() || m_events.load(std::memory_order_acquire) != seen; };
-				if (waiting) {
+				if (waiting && (!m_polling || (poll && !m_polling_fast))) {
+					const bool prev_fast = m_polling_fast;
+					const bool prev_poll = m_polling;
+					m_polling            = true;
+					m_polling_fast       = m_polling_fast || poll;
 					m_cv.wait_for(lock, poll ? std::chrono::microseconds(100) : std::chrono::microseconds(2000), moved);
+					m_polling      = prev_poll;
+					m_polling_fast = prev_fast;
 				} else {
 					m_cv.wait(lock, moved);
 				}
@@ -2003,6 +2009,8 @@ private:
 	const bool                          m_mapper;
 	std::mutex                          m_mutex;
 	std::condition_variable             m_cv;
+	bool                                m_polling      = false;
+	bool                                m_polling_fast = false;
 	std::vector<std::deque<Submission>> m_queues;
 	std::vector<std::deque<Piece>>      m_pieces; // the pieces of each priority's reads, in order
 	std::vector<std::jthread>           m_workers;
