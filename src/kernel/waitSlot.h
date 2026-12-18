@@ -9,6 +9,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
+#include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
 #include <linux/futex.h>
@@ -43,18 +45,26 @@ public:
 	~WaitSlot() { std::lock_guard<std::mutex> lock(m_mutex); }
 #endif
 
-	// The releaser, under the object's lock, after it wrote the waiter's result.
-	void Release() {
+	// The releaser, under the object's lock, after it wrote the waiter's result (WaitWakes::Release). The word to wake
+	// once the lock is released, nullptr when the waiter does not sleep.
+	[[nodiscard]] const void* Release() {
 #ifdef KYTY_WAIT_SLOT_FUTEX
-		// A spinning waiter needs no wake. The waiter may return and its stack be reused before the wake: a futex wake
-		// of a word no one waits on, or a spurious one of whatever waits there now, is harmless.
-		if (m_state.exchange(RELEASED, std::memory_order_release) == SLEEPING) {
-			syscall(SYS_futex, reinterpret_cast<uint32_t*>(&m_state), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
-		}
+		return m_state.exchange(RELEASED, std::memory_order_release) == SLEEPING ? &m_state : nullptr;
 #else
 		std::lock_guard<std::mutex> lock(m_mutex);
 		m_state.store(RELEASED, std::memory_order_release);
 		m_cv.notify_one();
+		return nullptr;
+#endif
+	}
+
+	// The waiter may have returned and its stack been reused: a futex wake of a word no one waits on, or a spurious one
+	// of whatever waits there now, is harmless.
+	static void Wake(const void* word) {
+#ifdef KYTY_WAIT_SLOT_FUTEX
+		syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+#else
+		(void)word;
 #endif
 	}
 
@@ -123,6 +133,41 @@ private:
 	std::mutex              m_mutex;
 	std::condition_variable m_cv;
 #endif
+};
+
+// The waiters released under an object's lock, woken when this goes out of scope: declared before the lock, so after it
+// is released. Woken under it, they come back to wait again and queue on the lock, for long when one of them takes the
+// releaser's CPU.
+class WaitWakes {
+public:
+	WaitWakes() = default;
+	~WaitWakes() {
+		for (size_t i = 0; i < m_count; i++) {
+			WaitSlot::Wake(m_words[i]);
+		}
+		for (const void* word: m_more) {
+			WaitSlot::Wake(word);
+		}
+	}
+	WaitWakes(const WaitWakes&)            = delete;
+	WaitWakes& operator=(const WaitWakes&) = delete;
+
+	void Release(WaitSlot* slot) {
+		const void* word = slot->Release();
+		if (word == nullptr) {
+			return;
+		}
+		if (m_count < std::size(m_words)) {
+			m_words[m_count++] = word;
+		} else {
+			m_more.push_back(word);
+		}
+	}
+
+private:
+	const void*              m_words[16];
+	size_t                   m_count = 0;
+	std::vector<const void*> m_more;
 };
 
 void KernelPollPendingSignalsForCurrentThread();

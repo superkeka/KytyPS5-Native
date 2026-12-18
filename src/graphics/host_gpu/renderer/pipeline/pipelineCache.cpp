@@ -457,7 +457,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		const bool materialized = ShaderRecompiler::IR::MaterializeResources(
 		    program.resource_plan, runtime, program.resources, program.specialization);
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-			// ASTRO BOT: a compute shader whose SRT holds a null resource pointer cannot be
+			// A compute shader whose SRT holds a null resource pointer cannot be
 			// specialized. Skip its dispatches like the unsupported-callable case above instead of
 			// terminating, so the rest of the frame (and the game) can go on.
 			if (!materialized) {

@@ -1,30 +1,42 @@
 # Debugging native GPU hangs on the BC-250
 
 How a hang of the native backend (`src/graphics/native_gpu`) is narrowed down to one packet or one
-shader. The board runs with `amdgpu.gpu_recovery=0`: a hung ring stays hung, the board stays on SSH,
-and its state can be read. After a capture the board needs a reboot (`sudo -n systemctl reboot`,
-allowed without a password for `deck`).
+shader.
+
+By default nothing stays hung. A watchdog notices a stuck gfx job or a GPU page fault well inside
+amdgpu's own timeout, stops the title's GPU work and ends the game with exit code 70; the log says
+why. That is enough to find most causes (sections 1 and 3).
+
+To look at a ring while it is hung, run with `amdgpu.gpu_recovery=0` and
+`KYTY_NATIVE_GPU_ON_HANG=disable`: the ring stays hung, the board stays on SSH, and its state can be
+read (sections 2 and 4). After such a capture the board needs a reboot.
 
 Scripts referred to below are in `tools/bc250-runs/` (copied to `/home/deck/dev/kyty-runs/` on the
 board) and `tools/bc250-native-probe/`.
 
 ## 1. Which ring
 
-The emulator log says which submission stopped:
+The emulator log says which submission stopped and what was done about it:
 
 ```
-native shadow: ring slot 1 submission 600 TIMED OUT; disabling native path
+native shadow: ring slot 1 submission 600 TIMED OUT <queue state>
+native watch: GPU failure on the submit side (timeout): stopping the title's GPU work and exiting
 native shadow: tracker stuck at 2999 (slot 1) for 12 s; draining
+native shadow: stop (timeout): ... 3 guest waits released, rings idle after 14 ms
 ```
+
+A different stop is not a hang: `native shadow: STOP: a form the direct path does not run: ...`
+(exit code 71) names a command form with no rule yet, and the address it was found at.
 
 Slot 0 is the gfx ring; slot n > 0 is amdgpu compute ring n - 1 (ACBs with
-`KYTY_NATIVE_GPU_ACB_RINGS`). At SIGTERM the backend releases the GPU waits it knows about
-(`N pending GPU waits released`); `rings STILL BUSY` means the ring waits on something else, or a
-shader does not finish.
+`KYTY_NATIVE_GPU_ACB_RINGS`). At a stop the backend releases the guest waits it knows about (the
+`stop (...)` line counts them); `rings STILL BUSY` in it means the ring waits on something else, or
+a shader does not finish.
 
 ## 2. Waiting or running: registers without root
 
-`kyty-lodhw` (root helper, socket `/tmp/kyty-lodhw.sock`) reads registers for `kyty-hw.py`:
+`kyty-lodhw` (root helper; installed as a service its socket is `/run/kyty-lodhw.sock`) reads
+registers for `kyty-hw.py`, which looks in `/tmp` unless `KYTY_LOD_HW_SOCK` names the socket:
 
 ```sh
 python3 kyty-hw.py busy 1     # GRBM_STATUS sampled: CP_BUSY, SPI_BUSY, CB/DB/PA ...
@@ -46,7 +58,7 @@ Absolute offsets are the gc_10_1_0 offsets plus 0x1260 (BASE_IDX 0) or 0xA000 (B
 KYTY_NATIVE_GPU_BREADCRUMBS=/home/deck/dev/kyty-runs/gt-crumbs KYTY_NATIVE_GPU_BREADCRUMB_SLOTS=32
 ```
 
-Every submission writes its guest buffer (`dcb_N.bin`, `acbdcb_N.bin`) and the translated IB
+Every submission writes its guest buffer (`dcb_N.bin`, `acbdcb_N.bin`) and the forwarded IB
 (`ib_N.bin`, `acbib_N.bin`) to a ring of N slots; `last.txt` / `acblast.txt` name the newest slot.
 Files are `fdatasync`ed, so they survive a hard reset; frames get several times slower, which can
 move a timing-dependent hang.
@@ -55,14 +67,14 @@ move a timing-dependent hang.
 - For a stuck wait: list every WAIT_REG_MEM (address, function, reference) in the newest IBs of each
   ring, then search all buffers for the packet that writes that address (RELEASE_MEM, WRITE_DATA).
 - Guest labels can be read from the hung process: `/proc/PID/mem` at the guest address (guest VA ==
-  host VA). Scratch addresses (`0x4000_01ff_f000` page: tracker slots at 1040 + 16 n, barrier
+  host VA). Scratch addresses (from `0x4000_03fd_7000`: tracker slots at 1040 + 16 n, barrier
   fences) belong to the backend.
 
 ## 4. Waves and page faults (root)
 
-`bc250-umr-nopasswd.sh` (once, with the password) lets `deck` run `umr` without one. umr's
-cyan_skillfish database lacks SQ_CMD and other GC registers; the navi10 one has the same GC 10.1
-offsets:
+`umr` needs root. Its cyan_skillfish database lacks SQ_CMD and other GC registers; the navi10 one
+has the same GC 10.1 offsets. Halt waves only on a GPU that is already hung: on a working GPU it can
+take the whole machine down.
 
 ```sh
 sudo -n umr -f navi10 -O halt_waves -wa > waves.txt

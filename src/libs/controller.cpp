@@ -13,6 +13,7 @@
 #include "common/threads.h"
 #include "kernel/pthread.h"
 #include "libs/dualSenseHaptics.h"
+#include "libs/steamGripHaptics.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "libs/padData.h"
@@ -195,6 +196,7 @@ private:
 	std::array<uint8_t, 2> m_vibration {};
 	uint64_t               m_vibration_until   = 0;
 	bool                   m_vibration_nonzero = false;
+	bool                   m_motors_on         = false; // the last SDL rumble sent to the pad was not zero
 	std::array<uint8_t, 3> m_last_lightbar {};
 	bool                   m_lightbar_valid    = false;
 	PadTriggerEffectParam  m_trigger_effect {};
@@ -209,7 +211,9 @@ static std::array<std::unique_ptr<GameController>, Config::MAX_PLAYERS> g_specia
 
 // KYTY_PAD_RECORD=<file>: every input event a player takes (buttons, axes, the right stick, the touch pad; not motion)
 // goes to the file as a line "<process time, us> <player> B <button> <down> | A <axis> <value> | R <x> <y> |
-// T <finger> <down> <x> <y>". KYTY_PAD_REPLAY=<file> feeds such a file back from PadInit on, each event at its
+// T <finger> <down> <x> <y>", and what the title sends back: "V <large> <small>" for a vibration request,
+// "E <trigger> <mode> <data, hex>" for a trigger effect and "S <left> <right>" when a trigger effect state changes
+// (replay skips these). KYTY_PAD_REPLAY=<file> feeds such a file back from PadInit on, each event at its
 // process time plus KYTY_PAD_REPLAY_SHIFT_MS, as host input next to the real pads: a run driven as it was recorded.
 // While KYTY_PAD_REPLAY plays, only its events reach the players: a connected pad's own events (an idle stick
 // reports its jitter hundreds of times a second) would overwrite the replayed axes and buttons.
@@ -631,6 +635,7 @@ void GameController::SetDevices(int active_id) {
 	m_vibration          = {};
 	m_vibration_until    = 0;
 	m_vibration_nonzero  = false;
+	m_motors_on          = false;
 	m_lightbar_valid     = false;
 	m_trigger_effect     = {};
 	m_trigger_state      = {};
@@ -984,6 +989,9 @@ void GameController::SetVibration(uint8_t large_motor, uint8_t small_motor) {
 		m_vibration_until = 0;
 		return;
 	}
+	if (m_vibration[0] != large_motor || m_vibration[1] != small_motor) {
+		PadRecord(m_player, "V %d %d", static_cast<int>(large_motor), static_cast<int>(small_motor));
+	}
 	m_vibration         = {large_motor, small_motor};
 	m_vibration_until   = (large_motor != 0 || small_motor != 0) ? (SDL_GetTicks() + RUMBLE_DURATION_MS) : 0;
 	m_vibration_nonzero = (large_motor != 0 || small_motor != 0);
@@ -997,6 +1005,18 @@ void GameController::ApplyVibration() {
 	const auto scale       = duration != 0 ? GetSettingScale(Setting::VibrationIntensity) : 0.0f;
 	const auto large_motor = Scale(m_vibration[0], scale);
 	const auto small_motor = Scale(m_vibration[1], scale);
+	// A Steam Controller (2026) whose grips play this player's haptics: its rumble would fight them meanwhile, so
+	// rumble changes are held. A rumble already running is stopped, though (once): SDL repeats a Steam Controller's
+	// last rumble every 40 ms until its duration (65 s here) ends, so a dropped stop kept the motors going (#23).
+	if (m_active_id != HOST_INPUT_CONTROLLER_ID && SteamGrip::Busy(m_active_id)) {
+		if (m_motors_on) {
+			if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(m_active_id)); pad != nullptr) {
+				(void)SDL_RumbleGamepad(pad, 0, 0, 0);
+			}
+			m_motors_on = false;
+		}
+		return;
+	}
 	// The DualSense haptics backend drives a single pad, so only player 1 uses it.
 	if (m_player == 0 &&
 	    DualSenseHaptics::SetVibration(m_active_id, large_motor, small_motor, duration)) {
@@ -1016,6 +1036,8 @@ void GameController::ApplyVibration() {
 	const auto small = static_cast<uint16_t>(small_motor * 0x101U);
 	if (!SDL_RumbleGamepad(pad, large, small, duration)) {
 		LOGF("\t rumble failed: %s\n", SDL_GetError());
+	} else {
+		m_motors_on = large != 0 || small != 0;
 	}
 }
 
@@ -1052,6 +1074,11 @@ bool GameController::SetTriggerEffect(const PadTriggerEffectParam& param) {
 		if ((param.trigger_mask & (1u << i)) != 0) {
 			m_trigger_effect.trigger_mask |= static_cast<uint8_t>(1u << i);
 			m_trigger_effect.command[i] = param.command[i];
+			char data[2 * sizeof(param.command[i].data) + 1];
+			for (size_t b = 0; b < sizeof(param.command[i].data); b++) {
+				std::snprintf(data + 2 * b, 3, "%02x", static_cast<unsigned>(param.command[i].data[b]));
+			}
+			PadRecord(m_player, "E %d %u %s", i, param.command[i].mode, data);
 		}
 	}
 	UpdateTriggerEffectState();
@@ -1066,10 +1093,14 @@ void GameController::GetTriggerEffectState(PadTriggerEffectStateInformation* inf
 void GameController::UpdateTriggerEffectState() {
 	// Track every input event so a weapon remains fired even when the game polls after release
 	// starts.
+	const auto before = m_trigger_state;
 	for (int i = 0; i < 2; i++) {
 		m_trigger_state.state[i] = TriggerEffectState(
 		    m_trigger_effect.command[i], m_state.axes[static_cast<int>(Axis::TriggerLeft) + i],
 		    m_trigger_state.state[i]);
+	}
+	if (before.state[0] != m_trigger_state.state[0] || before.state[1] != m_trigger_state.state[1]) {
+		PadRecord(m_player, "S %d %d", m_trigger_state.state[0], m_trigger_state.state[1]);
 	}
 }
 
@@ -1311,6 +1342,14 @@ void ResetInputState() {
 
 int GetActiveControllerId() {
 	return g_players[0] != nullptr ? g_players[0]->GetActiveControllerId() : -1;
+}
+
+int GetActiveControllerIdForUser(int user_id) {
+	const int player = Config::GetPlayerFromUserId(user_id);
+	if (player <= 0 || player >= Config::MAX_PLAYERS || g_players[player] == nullptr) {
+		return GetActiveControllerId();
+	}
+	return g_players[player]->GetActiveControllerId();
 }
 
 bool IsPlayerConnected(int player) {

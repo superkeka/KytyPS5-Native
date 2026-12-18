@@ -82,14 +82,28 @@ void PollSignals(signal_poll_func_t signal_poll) {
 // either of its words share a bucket.
 std::atomic<uint32_t> g_waiters[1024];
 
-std::atomic<uint32_t>& WaiterCount(volatile void* address) {
+// Buckets a thread has ever slept on (HadWaiters): one bit each.
+std::atomic<uint64_t> g_had_waiters[1024 / 64];
+
+uint32_t WaiterBucket(volatile void* address) {
 	const auto granule = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(address) >> 3u);
-	return g_waiters[(granule * 0x9e3779b1u) >> 22u];
+	return (granule * 0x9e3779b1u) >> 22u;
+}
+
+std::atomic<uint32_t>& WaiterCount(volatile void* address) {
+	return g_waiters[WaiterBucket(address)];
 }
 
 struct CountedWaiter {
 	std::atomic<uint32_t>& count;
-	explicit CountedWaiter(volatile void* address): count(WaiterCount(address)) { count.fetch_add(1, std::memory_order_seq_cst); }
+	explicit CountedWaiter(volatile void* address): count(WaiterCount(address)) {
+		const uint32_t bucket = WaiterBucket(address);
+		const uint64_t bit    = 1ull << (bucket & 63u);
+		if ((g_had_waiters[bucket >> 6u].load(std::memory_order_relaxed) & bit) == 0) {
+			g_had_waiters[bucket >> 6u].fetch_or(bit, std::memory_order_relaxed);
+		}
+		count.fetch_add(1, std::memory_order_seq_cst);
+	}
 	~CountedWaiter() { count.fetch_sub(1, std::memory_order_release); }
 	CountedWaiter(const CountedWaiter&)            = delete;
 	CountedWaiter& operator=(const CountedWaiter&) = delete;
@@ -351,6 +365,11 @@ int Wait64(volatile uint64_t* address, uint64_t expected, std::chrono::nanosecon
 bool HasWaiters(volatile void* address) {
 	std::atomic_thread_fence(std::memory_order_seq_cst);
 	return WaiterCount(address).load(std::memory_order_relaxed) != 0;
+}
+
+bool HadWaiters(volatile void* address) {
+	const uint32_t bucket = WaiterBucket(address);
+	return (g_had_waiters[bucket >> 6u].load(std::memory_order_relaxed) & (1ull << (bucket & 63u))) != 0;
 }
 
 int Wake(volatile void* address, int32_t count) {

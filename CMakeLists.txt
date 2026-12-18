@@ -579,6 +579,12 @@ add_executable(save_data_memory_tests EXCLUDE_FROM_ALL
 target_link_libraries(save_data_memory_tests common fmt::fmt)
 target_include_directories(save_data_memory_tests PRIVATE ${inc_headers})
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	add_executable(save_data_transaction_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SaveDataTransactionTests.cpp")
+	target_link_libraries(save_data_transaction_tests common fmt::fmt)
+	target_include_directories(save_data_transaction_tests PRIVATE ${inc_headers})
+endif()
+
 add_executable(png_enc_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/PngEncTests.cpp")
 target_link_libraries(png_enc_tests common fmt::fmt)
 target_include_directories(png_enc_tests PRIVATE ${inc_headers})
@@ -680,6 +686,7 @@ foreach(test_shader gpu_test_ms_depth gpu_test_ray_query)
 endforeach()
 
 add_kyty_full_emulator_test(agc_reset_table_cp_tests "${KYTY_TESTS_DIR}/AgcResetTableCpTests.cpp")
+add_kyty_full_emulator_test(agc_hle_words_tests "${KYTY_TESTS_DIR}/AgcHleWordsTests.cpp")
 
 add_kyty_full_emulator_test(virtual_memory_allocation_tests "${KYTY_TESTS_DIR}/VirtualMemoryAllocationTests.cpp")
 add_library(kyty_test_gtest STATIC EXCLUDE_FROM_ALL

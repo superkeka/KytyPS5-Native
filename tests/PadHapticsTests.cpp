@@ -34,7 +34,7 @@ std::vector<Device>                   devices;
 std::vector<SDL_AudioStream*>         streams;
 Rumble                                rumble {};
 Uint64                                now        = 1000;
-int                                   audio_refs = 0, opens = 0, rumble_calls = 0;
+int                                   audio_refs = 0, opens = 0, rumble_calls = 0, rumble_reports = 0;
 bool                                  fail_open = false, fail_resume = false;
 int                                   actual_channels = 4;
 SDL_AudioDeviceID                     opened_device   = 0;
@@ -236,6 +236,7 @@ bool RumbleGamepad(SDL_Gamepad* pad, Uint16 large, Uint16 small, Uint32 duration
 	// SDL only sends a new report when the strengths change.
 	if (large != cached_rumble[id].large || small != cached_rumble[id].small) {
 		pad_rumble[id] = {large, small, duration};
+		rumble_reports++;
 	}
 	cached_rumble[id] = {large, small, duration};
 	rumble            = pad_rumble[id];
@@ -326,10 +327,22 @@ namespace Libs::Controller {
 int GetActiveControllerId() {
 	return active_controller;
 }
+int GetActiveControllerIdForUser(int) {
+	return active_controller;
+}
 float GetSettingScale(Setting setting) {
 	return setting == Setting::SpeakerVolume ? speaker_scale : vibration_scale;
 }
 } // namespace Libs::Controller
+
+// (bc250) No Steam Controller 2026 here: its grip haptics (steamGripHaptics.cpp) claim no pad.
+namespace Libs::Controller::SteamGrip {
+bool     Claims(int) { return false; }
+uint64_t Queue(int, const float*, uint32_t, uint32_t, bool) { return 0; }
+bool     Busy(int) { return false; }
+bool     SpeakerEnabled() { return false; }
+void     Shutdown() {}
+} // namespace Libs::Controller::SteamGrip
 
 namespace Libs::LibKernel {
 uint64_t KYTY_SYSV_ABI KernelGetProcessTime() {
@@ -370,7 +383,7 @@ struct Fixture {
 		active_controller   = 1;
 		speaker_scale = vibration_scale = 1.0f;
 		now                 = 1000;
-		opens = rumble_calls = 0;
+		opens = rumble_calls = rumble_reports = 0;
 		fail_open = fail_resume = false;
 		actual_channels         = 4;
 	}
@@ -461,7 +474,10 @@ void TestDiscoveryAndHotplug() {
 void TestRumbleFallbackGains() {
 	Fixture f;
 	auto    port = Open();
+	// Rumble made from haptics goes out at most every 50 ms on every pad (issue #18): each value here comes a
+	// little later, as a title's audio blocks do.
 	const auto queue = [&](std::array<float, 2> gains) {
+		now += 51;
 		Check(Haptics::Queue(port.get(), 2, pcm.data(), 2, 2, true, unity.data(), 1.0f,
 		                     gains.data()) == 2 * 1000000 / 48000,
 		      "rumble fallback playback time is wrong");
@@ -476,6 +492,41 @@ void TestRumbleFallbackGains() {
 	Check(pad_rumble[2].large == 0 && pad_rumble[2].small == 0,
 	      "muted fallback channels still rumbled");
 	Check(streams.empty() && hid_opens == 0, "rumble fallback opened an audio device");
+	// A second value within 50 ms is held back (a pad over Bluetooth could not take ~200 requests a second); the
+	// next one after 50 ms goes out.
+	queue({0.5f, 0.0f});
+	std::array<float, 2> soon {0.0f, 0.25f};
+	(void)Haptics::Queue(port.get(), 2, pcm.data(), 2, 2, true, unity.data(), 1.0f, soon.data());
+	Check(pad_rumble[2].large == 32767 && pad_rumble[2].small == 0, "rumble within 50 ms was not held back");
+	queue({0.0f, 0.25f});
+	Check(pad_rumble[2].large == 0 && pad_rumble[2].small == 16383, "rumble after 50 ms did not go out");
+}
+
+void TestRumbleFallbackWireless() {
+	Fixture f;
+	wireless  = true;
+	auto port = Open();
+	// A wireless pad gets rumble made from haptics at most every 100 ms, in 16 steps per motor.
+	const auto queue = [&](uint64_t after_ms, std::array<float, 2> gains) {
+		now += after_ms;
+		(void)Haptics::Queue(port.get(), 2, pcm.data(), 2, 2, true, unity.data(), 1.0f, gains.data());
+	};
+	queue(51, {0.0f, 0.25f});
+	Check(pad_rumble[2].large == 0 && pad_rumble[2].small == 17476 && rumble_reports == 1,
+	      "wireless rumble is not in 16 steps");
+	queue(51, {0.4f, 0.0f});
+	Check(pad_rumble[2].small == 17476 && rumble_reports == 1, "wireless rumble within 100 ms was not held back");
+	queue(51, {0.4f, 0.0f});
+	Check(pad_rumble[2].large == 26214 && pad_rumble[2].small == 0 && rumble_reports == 2,
+	      "wireless rumble after 100 ms did not go out");
+	// A value in the same step sends no new report.
+	queue(101, {0.41f, 0.0f});
+	Check(pad_rumble[2].large == 26214 && rumble_reports == 2 && rumble.duration == 150,
+	      "a value in the same step sent a report");
+	// Silence still stops the motors at once.
+	queue(1, {0.0f, 0.0f});
+	Check(pad_rumble[2].large == 0 && pad_rumble[2].small == 0 && rumble_reports == 3,
+	      "wireless rumble did not stop at once");
 }
 
 void TestRumbleFallbackSwitch() {
@@ -520,8 +571,9 @@ void TestSpeaker() {
 	Check(Haptics::Queue(speaker.get(), 1, stereo.data(), 2, 2, true, unity.data()) ==
 	          2 * 1000000 / 48000,
 	      "queued speaker playback time is wrong");
-	auto other     = Open(true);
-	connected_pads = {3};
+	auto other        = Open(true);
+	connected_pads    = {3};
+	active_controller = 3; // the player went on with pad 3: it is player 1's pad now (a76257e0)
 	Haptics::Queue(other.get(), 3, pcm.data(), 2, 2, true, unity.data());
 	Check(effects[1][0] == 0x80 && effects[1][1] == 0 && effects[1][7] == 0 && effects[3] == routed,
 	      "switching pads left the old speaker routed");
@@ -688,14 +740,16 @@ void TestSpeakerSwitchAndFailures() {
 	fail_effect = false;
 	now += 2001;
 	Check(queue(1) != 0, "speaker did not recover after routing failed");
-	connected_pads = {3};
-	devices        = {{20, "Speakers (DualSense Wireless Controller)", 4}};
+	connected_pads    = {3};
+	active_controller = 3; // the player went on with pad 3 (a pad's audio follows its player's active pad, a76257e0)
+	devices           = {{20, "Speakers (DualSense Wireless Controller)", 4}};
 	Check(queue(3) != 0 && opened_device == 20 && effects[1][7] == 0 && effects[3][7] == 0x30,
 	      "persistent speaker port did not follow the new controller immediately");
 	// An idle stream on the old pad must not keep the new pad routed after its
 	// last port closes.
-	connected_pads = {1};
-	auto other     = Open(true);
+	connected_pads    = {1};
+	active_controller = 1;
+	auto other        = Open(true);
 	Check(Haptics::Queue(other.get(), 1, pcm.data(), 2, 2, true, unity.data()) != 0,
 	      "second speaker port failed");
 	other.reset();
@@ -777,6 +831,7 @@ void TestBluetoothAudioAndIdentity() {
 
 	// A different active DualSense has a different HID address, even if both are
 	// paired.
+	active_controller = 3;
 	Check(Haptics::Queue(vibration.get(), 3, haptic.data(), 1024, 2, true, unity.data()) != 0 &&
 	          opened_hid_pad == 3,
 	      "Bluetooth stream followed the wrong controller");
@@ -1150,13 +1205,17 @@ void TestUsbAndBluetoothFeatureParity() {
 	auto               wired_speaker    = Open(true);
 	auto               wireless_speaker = Open(true);
 	std::vector<float> sound(2048, 0.25f);
+	// The player switches between the wired and the Bluetooth pad (a pad's audio follows its player's active pad).
+	active_controller = 1;
 	Check(Haptics::Queue(wired_speaker.get(), 1, sound.data(), 1024, 2, true, unity.data()) != 0 &&
 	          opened_device == 10,
 	      "Bluetooth pad disabled the wired pad speaker");
+	active_controller = 3;
 	Check(Haptics::Queue(wireless_speaker.get(), 3, sound.data(), 1024, 2, true, unity.data()) !=
 	              0 &&
 	          opened_hid_pad == 3,
 	      "wired pad disabled the Bluetooth speaker");
+	active_controller = 1;
 	Check(Haptics::Queue(wired_speaker.get(), 1, sound.data(), 1024, 2, true, unity.data()) != 0 &&
 	          effects[1][7] == 0x30 && effects[3][7] == 0,
 	      "returning to the wired speaker left Bluetooth routing active");
@@ -1322,6 +1381,7 @@ int main() {
 	TestDiscoveryAndHotplug();
 	TestRumbleFallbackGains();
 	TestRumbleFallbackSwitch();
+	TestRumbleFallbackWireless();
 	TestSpeaker();
 	TestSpeakerUnplug();
 	TestSpeakerSwitchAndFailures();

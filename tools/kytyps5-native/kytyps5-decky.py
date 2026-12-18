@@ -18,11 +18,13 @@ it. KytyPS5-Native is always left on.
 It never fails a launch: any error is printed and the exit status stays 0.
 """
 import asyncio
+import base64
 import json
 import os
+import struct
 import sys
-
-import aiohttp
+import time
+import urllib.parse
 
 DECKY = os.environ.get("KYTYPS5_DECKY_URL", "http://127.0.0.1:1337")
 ALWAYS_KEEP = {"KytyPS5-Native"}
@@ -75,50 +77,164 @@ def write_state(names):
     os.replace(tmp, STATE)
 
 
+def first_line(head):
+    return head.split(b"\r\n", 1)[0].decode(errors="replace")
+
+
+class WebSocket:
+    """A text-only websocket client (RFC 6455) on asyncio streams: no aiohttp, which neither the system
+    Python nor the AppImage's has, so this runs with any python3."""
+
+    def __init__(self, reader, writer):
+        self.reader, self.writer = reader, writer
+
+    @classmethod
+    async def connect(cls, host, port, path):
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), 3)
+        key = base64.b64encode(os.urandom(16)).decode()
+        writer.write((f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+        if not head.startswith(b"HTTP/1.1 101"):
+            writer.close()
+            raise ConnectionError("websocket refused: " + first_line(head))
+        return cls(reader, writer)
+
+    async def _send(self, opcode, payload):
+        mask = os.urandom(4)
+        n = len(payload)
+        head = bytes([0x80 | opcode])
+        head += bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + struct.pack(">H", n) if n < 65536 else \
+            bytes([0x80 | 127]) + struct.pack(">Q", n)
+        self.writer.write(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+        await self.writer.drain()
+
+    async def send_json(self, data):
+        await self._send(0x1, json.dumps(data).encode())
+
+    async def receive_json(self):
+        """The next text message, as JSON; pings are answered, a close ends it with ConnectionError."""
+        message = b""
+        while True:
+            b0, b1 = await self.reader.readexactly(2)
+            n = b1 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", await self.reader.readexactly(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", await self.reader.readexactly(8))[0]
+            mask = await self.reader.readexactly(4) if b1 & 0x80 else None
+            payload = await self.reader.readexactly(n)
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            opcode = b0 & 0x0F
+            if opcode == 0x8:
+                raise ConnectionError("Decky closed the connection")
+            if opcode == 0x9:
+                await self._send(0xA, payload)
+                continue
+            if opcode in (0x0, 0x1, 0x2):
+                message += payload
+                if b0 & 0x80:
+                    if opcode == 0x2:  # (binary: not Decky's)
+                        message = b""
+                        continue
+                    return json.loads(message)
+
+    async def close(self):
+        try:
+            await self._send(0x8, b"")
+        except OSError:
+            pass
+        self.writer.close()
+
+
+async def http_get(host, port, path):
+    reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), 3)
+    try:
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n".encode())
+        await writer.drain()
+        data = await asyncio.wait_for(reader.read(), 5)
+    finally:
+        writer.close()
+    head, _, body = data.partition(b"\r\n\r\n")
+    if not head.startswith(b"HTTP/1.1 200") and not head.startswith(b"HTTP/1.0 200"):
+        raise ConnectionError(path + ": " + first_line(head))
+    if b"transfer-encoding: chunked" in head.lower():  # (one chunk is enough for a token)
+        size, _, rest = body.partition(b"\r\n")
+        body = rest[:int(size, 16)]
+    return body.decode()
+
+
 class Decky:
     """One websocket to Decky Loader, the way its own frontend talks to it."""
 
     async def __aenter__(self):
-        self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=3))
+        url = urllib.parse.urlsplit(DECKY)
+        host, port = url.hostname, url.port or 80
         last = None
         # Right after a boot Decky may still be starting.
         for _ in range(10):
             try:
-                async with self.session.get(f"{DECKY}/auth/token", timeout=aiohttp.ClientTimeout(total=5)) as r:
-                    token = (await r.text()).strip()
-                self.ws = await self.session.ws_connect(f"{DECKY}/ws", params={"auth": token})
-                self.next_id = 0
+                token = (await http_get(host, port, "/auth/token")).strip()
+                self.ws = await WebSocket.connect(host, port, "/ws?" + urllib.parse.urlencode({"auth": token}))
+                # Decky keeps the answer to an id until it hears it was received, over connections too: ids that
+                # were not used before, so that a connection lost half way does not answer for the next one.
+                self.next_id = time.time_ns() // 1000
                 return self
-            except (aiohttp.ClientError, OSError) as e:  # a timeout is an OSError
+            except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError) as e:
                 last = e
                 await asyncio.sleep(1)
-        await self.session.close()
         raise ConnectionError(f"Decky is not reachable ({last})")
 
     async def __aexit__(self, *exc):
         await self.ws.close()
-        await self.session.close()
 
     async def call(self, route, *args, timeout=30):
-        self.next_id += 1
-        call_id = self.next_id
-        await self.ws.send_json({"type": CALL, "id": call_id, "route": route, "args": list(args)})
+        result = (await self.call_each(route, [args], timeout))[0]
+        if isinstance(result, Exception):
+            raise result
+        return result
 
-        async def answer():
-            async for msg in self.ws:
-                if msg.type != aiohttp.WSMsgType.TEXT:
+    async def call_each(self, route, calls, timeout=30, done=None):
+        """One call of route per argument list, all at once: Decky runs each in a task of its own.
+
+        Returns the results in the order of calls, an exception where a call failed. done(index, result) is
+        called as each one ends.
+        """
+        waiting = {}
+        results = [None] * len(calls)
+
+        def finish(index, result):
+            results[index] = result
+            if done is not None:
+                done(index, result)
+
+        for index, args in enumerate(calls):
+            self.next_id += 1
+            waiting[self.next_id] = index
+            await self.ws.send_json({"type": CALL, "id": self.next_id, "route": route, "args": list(args)})
+
+        async def answers():
+            while waiting:
+                data = await self.ws.receive_json()
+                # Events Decky emits on its own (plugin loaded, disabled...) are not an answer.
+                if not isinstance(data, dict) or data.get("id") not in waiting or \
+                        data.get("type") not in (REPLY, DISCARD, ERROR):
                     continue
-                data = msg.json()
-                # Events Decky emits on its own (plugin loaded, disabled...) are not the answer.
-                if data.get("id") != call_id or data.get("type") not in (REPLY, DISCARD, ERROR):
-                    continue
+                index = waiting.pop(data["id"])
                 if data["type"] == ERROR:
-                    raise RuntimeError(data.get("error", {}).get("message") or data.get("error"))
-                await self.ws.send_json({"type": RECEIVED, "id": call_id})
-                return data.get("result")
-            raise ConnectionError("Decky closed the connection")
+                    finish(index, RuntimeError((data.get("error") or {}).get("message") or data.get("error")))
+                else:
+                    finish(index, data.get("result"))
+                await self.ws.send_json({"type": RECEIVED, "id": data["id"]})
 
-        return await asyncio.wait_for(answer(), timeout)
+        try:
+            await asyncio.wait_for(answers(), timeout)
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError) as e:
+            for index in waiting.values():
+                finish(index, ConnectionError(str(e) or "Decky did not answer in time"))
+        return results
 
 
 async def list_plugins(decky):
@@ -148,20 +264,20 @@ async def disable():
     async with Decky() as decky:
         plugins = await list_plugins(decky)
         off = await off_now(decky, plugins)
+        names = [p["name"] for p in plugins if p["name"] not in off and p["name"] not in keep]
+        if not names:
+            return
+        # Written before the calls: a stop half done is still turned back on after the game.
         state = read_state()
-        for p in plugins:
-            name = p["name"]
-            if name in off or name in keep:
-                continue
-            # Written before the call: a stop half done is still turned back on after the game.
-            if name not in state:
-                state.append(name)
-                write_state(state)
-            try:
-                await decky.call("utilities/disable_plugin", name)
-                say(f"{name}: off")
-            except Exception as e:  # noqa: BLE001 - one plugin must not stop the others
-                say(f"{name}: could not turn off ({e})")
+        write_state(state + [n for n in names if n not in state])
+
+        def done(index, result):
+            failed = isinstance(result, Exception)
+            say(f"{names[index]}: " + (f"could not turn off ({result})" if failed else "off"))
+
+        # All at once: Decky gives a plugin that does not stop when asked 5 s before it kills it, and one by
+        # one those add up to half a minute of black screen before the game.
+        await decky.call_each("utilities/disable_plugin", [(n,) for n in names], done=done)
 
 
 async def sync_flags(decky):

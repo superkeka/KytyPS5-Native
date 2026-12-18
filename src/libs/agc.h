@@ -56,10 +56,9 @@ struct AgcStartState {
 	uint32_t                                   version = 0;
 };
 AgcStartState AgcStartStateDefaults(uint32_t ver);
-// True for the default context table AgcDcbContextStateOp loads (a clear, a push then clear).
-bool AgcIsDefaultContextTable(const void* table);
-// True for an address inside the SH and UCONFIG default tables AgcDcbResetQueue loads (ops 2, 4 and 0x800).
-bool AgcIsResetTable(const void* table);
+// True for a register libSceAgc's default tables of the title's version carry (space 0 context, 1 SH, 2 UCONFIG): the
+// tables a context-state op or a queue reset loads hold registers Kyty's CP does not model.
+bool AgcIsDefaultTableRegister(uint32_t space, uint32_t offset);
 // The version the title passed to AgcInit, UINT32_MAX before it did.
 uint32_t AgcRegisterDefaultsVersion();
 
@@ -255,7 +254,7 @@ uint32_t* KYTY_SYSV_ABI AgcAcbWaitRegMem(CommandBuffer* buf, uint8_t size, uint8
                                          uint64_t reference, uint64_t mask, uint32_t poll_cycles);
 uint64_t KYTY_SYSV_ABI  AgcAcbWaitOnAddressGetSize(uint8_t size);
 uint32_t* KYTY_SYSV_ABI AgcAcbMemSemaphore(CommandBuffer* buf, const volatile void* address,
-                                           uint8_t mailbox, uint8_t signal_type, uint8_t op);
+                                           uint8_t mailbox, uint8_t signal_type, int32_t op);
 uint32_t* KYTY_SYSV_ABI AgcAcbDmaData(CommandBuffer* buf, uint8_t dst, uint8_t dst_cache_policy,
                                       uint64_t dst_address_or_offset, uint8_t src,
                                       uint8_t  src_cache_policy,
@@ -331,6 +330,11 @@ uint32_t* KYTY_SYSV_ABI AgcDcbWaitRegMem(CommandBuffer* buf, uint8_t size, uint8
                                          uint64_t mask, uint32_t poll_cycles);
 uint64_t KYTY_SYSV_ABI  AgcDcbWaitOnAddressGetSize(uint32_t size);
 bool                    AgcIsInternalDataPacket(uint32_t cmd_id, const uint32_t* payload);
+// The 64 dwords of sceAgcDriverSetFlip and the 32 of sceAgcDriverWaitUntilSafeForRendering at `cmd`, once VideoOut has
+// given the flip's context, the display buffer's label (0 for a negative index) and the port's bus. Returns `cmd`.
+uint32_t* AgcWriteSetFlipBlock(uint32_t* cmd, bool acb, int32_t display_buffer_index, uint32_t flip_mode, int64_t flip_arg,
+                               uint32_t ctx, uint64_t label, uint32_t bus);
+uint32_t* AgcWriteWaitUntilSafeBlock(uint32_t* cmd, bool acb, int32_t display_buffer_index, uint64_t label);
 uint32_t* KYTY_SYSV_ABI AgcDcbSetMarker(CommandBuffer* buf, const char* str, uint32_t color);
 uint32_t* KYTY_SYSV_ABI AgcDcbPushMarker(CommandBuffer* buf, const char* str, uint32_t color);
 uint32_t* KYTY_SYSV_ABI AgcDcbPopMarker(CommandBuffer* buf);
@@ -341,7 +345,7 @@ int KYTY_SYSV_ABI AgcQueueEndOfPipeActionPatchAddress(uint32_t* cmd, const volat
 int KYTY_SYSV_ABI AgcQueueEndOfPipeActionPatchData(uint32_t* cmd, uint64_t data);
 
 uint32_t* KYTY_SYSV_ABI AgcDcbMemSemaphore(CommandBuffer* buf, const volatile void* address,
-                                           uint8_t mailbox, uint8_t signal_type, uint8_t op);
+                                           uint8_t mailbox, uint8_t signal_type, int32_t op);
 uint32_t* KYTY_SYSV_ABI AgcDcbAtomicMem(CommandBuffer* buf, uint8_t engine, uint8_t op,
                                         uint8_t command, uint8_t cache_policy,
                                         volatile void* address, uint64_t src, uint64_t cmp,
@@ -372,6 +376,24 @@ uint32_t* KYTY_SYSV_ABI AgcDcbAtomicGds(CommandBuffer* buf, uint32_t engine, uin
 uint32_t* KYTY_SYSV_ABI AgcAcbAtomicGds(CommandBuffer* buf, uint32_t op, uint32_t command, uint32_t write_confirm, uint32_t gds_base, uint16_t offset0,
                                         uint16_t offset1, uint32_t mask, uint32_t data0, uint64_t data1, uint64_t data2);
 uint32_t KYTY_SYSV_ABI AgcAcbAtomicGdsGetSize();
+uint32_t* KYTY_SYSV_ABI AgcDcbSetMarkerSpan(CommandBuffer* buf, const char* str, uint32_t len, uint32_t color);
+uint32_t* KYTY_SYSV_ABI AgcDcbPushMarkerSpan(CommandBuffer* buf, const char* str, uint32_t len, uint32_t color);
+uint32_t* KYTY_SYSV_ABI AgcAcbSetMarkerSpan(CommandBuffer* buf, const char* str, uint32_t len, uint32_t color);
+uint32_t* KYTY_SYSV_ABI AgcAcbPushMarkerSpan(CommandBuffer* buf, const char* str, uint32_t len, uint32_t color);
+uint32_t* KYTY_SYSV_ABI AgcDcbSetWorkloadStreamInactive(CommandBuffer* buf, uint32_t stream_id);
+uint32_t* KYTY_SYSV_ABI AgcAcbSetWorkloadStreamInactive(CommandBuffer* buf, uint32_t stream_id);
+uint32_t* KYTY_SYSV_ABI AgcDcbClearState(CommandBuffer* buf, uint32_t mode);
+uint32_t* KYTY_SYSV_ABI AgcDcbContextStateOpNoSave(CommandBuffer* buf, uint32_t operation);
+uint32_t* KYTY_SYSV_ABI AgcDcbResetQueueCurrent(CommandBuffer* buf);
+uint32_t* KYTY_SYSV_ABI AgcAcbResetComputeDefaults(CommandBuffer* buf);
+uint32_t* KYTY_SYSV_ABI AgcDcbSetCfRegisterDirect(CommandBuffer* buf, ShaderRegister reg);
+uint32_t* KYTY_SYSV_ABI AgcDcbSetCfRegisterRangeDirect(CommandBuffer* buf, uint32_t offset, const uint32_t* values,
+                                                       uint32_t num_values);
+uint32_t* KYTY_SYSV_ABI AgcDcbAtomicGds_v2(CommandBuffer* buf, uint32_t engine, uint32_t op, uint32_t command, uint32_t write_confirm,
+                                           uint32_t gds_base, uint16_t offset0, uint16_t offset1, uint32_t mask, uint32_t data0, uint64_t data1,
+                                           uint64_t data2);
+uint32_t* KYTY_SYSV_ABI AgcAcbAtomicGds_v2(CommandBuffer* buf, uint32_t op, uint32_t command, uint32_t write_confirm, uint32_t gds_base,
+                                           uint16_t offset0, uint16_t offset1, uint32_t mask, uint32_t data0, uint64_t data1, uint64_t data2);
 uint32_t KYTY_SYSV_ABI AgcDcbPrimeUtcl2GetSize();
 uint32_t KYTY_SYSV_ABI AgcAcbPrimeUtcl2GetSize();
 uint32_t KYTY_SYSV_ABI AgcDcbQueueEndOfShaderActionGetSize();
@@ -454,8 +476,8 @@ int KYTY_SYSV_ABI AgcDriverSubmitMultiAcbs(uint32_t queue, uint32_t* const* acbs
                                            const uint32_t* sizes_in_dwords, uint32_t count);
 int KYTY_SYSV_ABI AgcDriverAddEqEvent(LibKernel::EventQueue::KernelEqueue eq, int id, void* udata);
 int KYTY_SYSV_ABI AgcDriverDeleteEqEvent(LibKernel::EventQueue::KernelEqueue eq, int id);
-int KYTY_SYSV_ABI AgcDriverGetEqEventType(const LibKernel::EventQueue::KernelEvent* ev);
-uint32_t KYTY_SYSV_ABI AgcDriverGetEqContextId(const LibKernel::EventQueue::KernelEvent* ev);
+uint64_t KYTY_SYSV_ABI AgcDriverGetEqEventType(const LibKernel::EventQueue::KernelEvent* ev);
+uint64_t KYTY_SYSV_ABI AgcDriverGetEqContextId(const LibKernel::EventQueue::KernelEvent* ev);
 int KYTY_SYSV_ABI      AgcDriverSetTFRing(const volatile void* base, uint32_t size);
 int KYTY_SYSV_ABI  AgcDriverSetHsOffchipParam(uint64_t value0, uint64_t value1, uint64_t value2);
 bool KYTY_SYSV_ABI AgcDriverIsCaptureInProgress();

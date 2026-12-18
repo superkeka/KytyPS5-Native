@@ -2,13 +2,18 @@
 
 #include "common/logging/log.h"
 #include "common/threads.h"
+#include "libs/controller.h"
 #include "libs/dualSenseBluetooth.h"
+#include "libs/steamGripHaptics.h"
 
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <map>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Controller::DualSenseHaptics {
@@ -27,6 +32,20 @@ struct Stream {
 	uint16_t                    motor_high = 0;
 	uint64_t                    motor_ms   = 0;
 	bool                        motor_logged = false;
+	// "[pad-audio]" line in live.log every STAT_MS: what the title sends to the pad (before and after its volume and
+	// gains, per side), so a silent side can be told from a zero gain without the full log.
+	struct {
+		uint64_t start_ms      = 0;
+		uint64_t blocks        = 0;
+		uint64_t frames        = 0;
+		uint64_t left_to_right = 0; // speaker blocks played from the left side (right silent)
+		double   raw_sq[2]     = {0.0, 0.0};
+		double   out_sq[2]     = {0.0, 0.0};
+		uint32_t channels      = 0;
+		int      volume[2]     = {0, 0};
+		float    gain[2]       = {1.0f, 1.0f};
+		float    scale         = 1.0f; // the pad's speaker volume or vibration intensity setting
+	} stat;
 };
 
 namespace {
@@ -37,6 +56,49 @@ constexpr uint32_t MAX_QUEUE_MS = 80;
 // than some Bluetooth links carry: BlueZ drops the controller, bluez#2431). Its haptics drive the rumble motors instead, at
 // most every MOTOR_MIN_MS, and its speaker plays nothing. USB is unchanged.
 constexpr uint64_t MOTOR_MIN_MS = 50;
+// Rumble made from haptics on a wireless pad: at most every MOTOR_MIN_MS_WIRELESS, in MOTOR_LEVELS steps per motor (SDL
+// sends no report for an unchanged value, so nearby values cost nothing). A DualShock 4 over Bluetooth takes a 78-byte
+// output report per change; with up to 20 a second one lost its input while BlueZ reported EAGAIN on output writes
+// (PR #75). 10 a second is under a quarter of the ~47 a second that already drops some links (bluez#2431).
+constexpr uint64_t MOTOR_MIN_MS_WIRELESS = 100;
+constexpr uint32_t MOTOR_LEVELS          = 16;
+constexpr uint64_t STAT_MS               = 10000;
+
+void StatLine(Stream* stream, int controller, bool wireless) {
+	auto&          s   = stream->stat;
+	const uint64_t now = SDL_GetTicks();
+	if (s.start_ms == 0) {
+		s.start_ms = now;
+	}
+	if (now - s.start_ms < STAT_MS || s.frames == 0) {
+		return;
+	}
+	const auto rms = [&](double sq) { return std::sqrt(sq / static_cast<double>(s.frames)); };
+	char       line[384];
+	std::snprintf(line, sizeof(line),
+	              "[pad-audio] %s controller=%d %s window=%.1fs blocks=%llu ch=%u rms_in L/R=%.4f/%.4f rms_out L/R=%.4f/%.4f "
+	              "volume=%d/%d gain=%.2f/%.2f scale=%.2f right_from_left=%llu",
+	              stream->speaker ? "speaker" : "haptics", controller, wireless ? "bluetooth" : "usb",
+	              static_cast<double>(now - s.start_ms) / 1000.0, static_cast<unsigned long long>(s.blocks), s.channels,
+	              rms(s.raw_sq[0]), rms(s.raw_sq[1]), rms(s.out_sq[0]), rms(s.out_sq[1]), s.volume[0], s.volume[1],
+	              static_cast<double>(s.gain[0]), static_cast<double>(s.gain[1]), static_cast<double>(s.scale),
+	              static_cast<unsigned long long>(s.left_to_right));
+	LOGF("%s\n", line);
+	s          = {};
+	s.start_ms = now;
+}
+
+// KYTY_PAD_HAPTIC_RUMBLE=0: a pad without haptic audio (not a DualSense, not a Steam Controller (2026)) gets no rumble
+// made from the title's haptics; its normal vibration requests (scePadSetVibration) still rumble it. Some titles stream
+// a vehicle's engine through the haptics port, which then rumbles the pad without a break while driving.
+bool HapticRumbleOff() {
+	static const bool off = [] {
+		const char* v = SDL_getenv("KYTY_PAD_HAPTIC_RUMBLE");
+		return v != nullptr && v[0] == '0' && v[1] == '\0';
+	}();
+	return off;
+}
+
 bool BluetoothHapticsOff() {
 	static const bool off = [] {
 		const char* v = SDL_getenv("KYTY_DUALSENSE_BT_HAPTICS");
@@ -155,6 +217,29 @@ void CloseDevice(Stream* stream) {
 			}
 		}
 	}
+}
+
+// Whether a gamepad instance is a DualSense. SDL_GetGamepadTypeForID looks the pad's GUID up in SDL's mapping table (string
+// compares under the joystick lock): asked on every audio push that was ~2% of a core on the audio output thread, also with
+// no pad behind the id. An instance id names one connection and SDL never hands it out again, so a pad SDL knows keeps its
+// answer; an id with no pad yet is asked again after 2 s.
+bool IsDualSenseId(int controller) {
+	struct Known {
+		bool     ps;
+		uint64_t until;
+	};
+	static std::mutex                     mutex;
+	static std::unordered_map<int, Known> known;
+	const uint64_t                        now = SDL_GetTicks();
+	std::lock_guard                       lock(mutex);
+	if (const auto it = known.find(controller); it != known.end() && now < it->second.until) {
+		return it->second.ps;
+	}
+	const auto id   = static_cast<SDL_JoystickID>(controller);
+	const auto type = SDL_GetGamepadTypeForID(id);
+	const bool ps   = type == SDL_GAMEPAD_TYPE_PS5;
+	known[controller] = Known {ps, type != SDL_GAMEPAD_TYPE_UNKNOWN ? UINT64_MAX : now + 2000};
+	return ps;
 }
 
 bool IsWireless(int controller) {
@@ -342,8 +427,13 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 	if (frames == 0) {
 		return 0;
 	}
-	const bool is_dualsense =
-	    SDL_GetGamepadTypeForID(static_cast<SDL_JoystickID>(controller)) == SDL_GAMEPAD_TYPE_PS5;
+	const bool is_dualsense = IsDualSenseId(controller);
+	// The DualSense backend drives one pad, player 1's. Another player's DualSense gets no haptic audio (a vibration port
+	// plays nowhere, a speaker port on the main output); before, it played on player 1's pad. Steam Controllers (2026)
+	// and the rumble of other pads follow their own player.
+	if (is_dualsense && controller != Controller::GetActiveControllerId()) {
+		return 0;
+	}
 	const bool bt_motors = is_dualsense && BluetoothHapticsOff() && IsWireless(controller);
 	if (bt_motors && !stream->motor_logged) {
 		stream->motor_logged = true;
@@ -355,9 +445,45 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 		stream->next_check = 0;
 		return 0;
 	}
+	// A Steam Controller (2026) (KYTY_STEAM_GRIP_HAPTICS=1, guarded by its USB ids): the haptics play on its grips.
+	// With KYTY_STEAM_GRIP_SPEAKER=1 the pad speaker port does too, mixed in (else it plays on the main output).
+	if ((!stream->speaker || SteamGrip::SpeakerEnabled()) && !is_dualsense && SteamGrip::Claims(controller)) {
+		CloseDevice(stream);
+		stream->next_check = 0;
+		stream->buffer.assign(static_cast<size_t>(frames) * 2, 0.0f);
+		for (uint32_t frame = 0; frame < frames; frame++) {
+			for (uint32_t ch = 0; ch < 2; ch++) {
+				const auto src_ch = channels == 1 ? 0 : ch;
+				const auto index  = (static_cast<size_t>(first_frame) + frame) * channels + src_ch;
+				float      value  = is_float ? static_cast<const float*>(data)[index]
+				                             : static_cast<const int16_t*>(data)[index] / 32768.0f;
+				stream->stat.raw_sq[ch] += static_cast<double>(value) * value;
+				value *= volume[src_ch] / 32768.0f * gain * (gains != nullptr ? gains[src_ch] : 1.0f);
+				stream->stat.out_sq[ch] += static_cast<double>(value) * value;
+				stream->buffer[static_cast<size_t>(frame) * 2 + ch] = value;
+			}
+		}
+		const uint64_t queued_us =
+		    SteamGrip::Queue(controller, stream->buffer.data(), frames, stream->freq, stream->speaker);
+		if (queued_us != 0) {
+			stream->stat.blocks++;
+			stream->stat.frames += frames;
+			stream->stat.channels  = channels;
+			stream->stat.volume[0] = volume[0];
+			stream->stat.volume[1] = volume[channels > 1 ? 1 : 0];
+			stream->stat.gain[0]   = gains != nullptr ? gains[0] : 1.0f;
+			stream->stat.gain[1]   = gains != nullptr ? gains[channels > 1 ? 1 : 0] : 1.0f;
+			stream->stat.scale     = gain;
+			StatLine(stream, controller, false);
+			return queued_us;
+		}
+	}
 	if (!stream->speaker && (!is_dualsense || bt_motors)) {
 		CloseDevice(stream);
 		stream->next_check = 0;
+		if (!is_dualsense && HapticRumbleOff()) {
+			return static_cast<uint64_t>(frames) * 1000000 / stream->freq;
+		}
 		// Non-DualSense pads have no haptic audio path: approximate it with the rumble motors.
 		float peak[2] = {0.0f, 0.0f};
 		for (uint32_t frame = 0; frame < frames; frame++) {
@@ -370,17 +496,25 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 				peak[ch] = std::max(peak[ch], std::fabs(value));
 			}
 		}
-		const auto to_motor = [](float v) {
-			return static_cast<uint16_t>(std::clamp(v * 2.0f, 0.0f, 1.0f) * 65535.0f);
+		const bool wireless = IsWireless(controller);
+		const auto to_motor = [wireless](float v) {
+			const float level = std::clamp(v * 2.0f, 0.0f, 1.0f);
+			if (wireless) {
+				constexpr float steps = MOTOR_LEVELS - 1;
+				return static_cast<uint16_t>(std::round(level * steps) / steps * 65535.0f);
+			}
+			return static_cast<uint16_t>(level * 65535.0f);
 		};
 		const uint16_t low  = to_motor(peak[0]);
 		const uint16_t high = to_motor(peak[1]);
-		if (bt_motors) {
-			// Nonzero values at most every MOTOR_MIN_MS (the newest block wins); one zero when it goes silent.
+		{
+			// Nonzero values at most every MOTOR_MIN_MS (the newest block wins); one zero when it goes silent. A rumble
+			// request per audio block (~200 a second) was more than an Xbox pad over Bluetooth takes: the requests
+			// queued up and played on after the title had closed (issue #18).
 			const auto now    = SDL_GetTicks();
 			const bool silent = low == 0 && high == 0;
 			const bool was_on = stream->motor_low != 0 || stream->motor_high != 0;
-			if (silent ? !was_on : now - stream->motor_ms < MOTOR_MIN_MS) {
+			if (silent ? !was_on : now - stream->motor_ms < (wireless ? MOTOR_MIN_MS_WIRELESS : MOTOR_MIN_MS)) {
 				return static_cast<uint64_t>(frames) * 1000000 / stream->freq;
 			}
 			stream->motor_low  = low;
@@ -390,7 +524,7 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 		SDL_LockJoysticks();
 		if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(controller));
 		    pad != nullptr) {
-			(void) SDL_RumbleGamepad(pad, low, high, bt_motors ? 150 : 100);
+			(void) SDL_RumbleGamepad(pad, low, high, 150);
 		}
 		SDL_UnlockJoysticks();
 		return static_cast<uint64_t>(frames) * 1000000 / stream->freq;
@@ -419,20 +553,47 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 	const uint32_t output_channels = wireless ? 2 : 4;
 	const uint32_t channel_offset  = wireless || stream->speaker ? 0 : 2;
 	stream->buffer.assign(static_cast<size_t>(frames) * output_channels, 0.0f);
-	bool audible = false;
+	bool  audible = false;
+	float peak[2] = {0.0f, 0.0f};
 	for (uint32_t frame = 0; frame < frames; frame++) {
 		for (uint32_t ch = 0; ch < 2; ch++) {
 			const auto src_ch = channels == 1 ? 0 : ch;
 			const auto index  = (static_cast<size_t>(first_frame) + frame) * channels + src_ch;
 			float      value  = is_float ? static_cast<const float*>(data)[index]
 			                             : static_cast<const int16_t*>(data)[index] / 32768.0f;
+			stream->stat.raw_sq[ch] += static_cast<double>(value) * value;
 			value *= volume[src_ch] / 32768.0f * gain * (gains != nullptr ? gains[src_ch] : 1.0f);
+			stream->stat.out_sq[ch] += static_cast<double>(value) * value;
 			// USB places the speaker in front and the actuators in back; Bluetooth takes stereo.
 			stream->buffer[static_cast<size_t>(frame) * output_channels + ch + channel_offset] =
 			    value;
+			if (std::isfinite(value)) {
+				peak[ch] = std::max(peak[ch], std::fabs(value));
+			}
 			audible |= std::isfinite(value) && std::fabs(value) > 1.0f / 1024;
 		}
 	}
+	// The DualSense has one mono speaker, fed from the right channel of the speaker pair (RouteSpeaker). Titles fill
+	// a stereo speaker port differently: some write their phone and police scanner audio to the left side only and
+	// leave the right one silent, so the speaker stayed mute. A block whose right side is silent while the left one is
+	// not plays the left one on both; a title that feeds the right side is unchanged.
+	constexpr float kSilent = 1.0f / 65536;
+	if (stream->speaker && peak[1] <= kSilent && peak[0] > kSilent) {
+		for (uint32_t frame = 0; frame < frames; frame++) {
+			float* out = &stream->buffer[static_cast<size_t>(frame) * output_channels];
+			out[1]     = out[0];
+		}
+		stream->stat.left_to_right++;
+	}
+	stream->stat.blocks++;
+	stream->stat.frames += frames;
+	stream->stat.channels  = channels;
+	stream->stat.volume[0] = volume[0];
+	stream->stat.volume[1] = volume[channels > 1 ? 1 : 0];
+	stream->stat.gain[0]   = gains != nullptr ? gains[0] : 1.0f;
+	stream->stat.gain[1]   = gains != nullptr ? gains[channels > 1 ? 1 : 0] : 1.0f;
+	stream->stat.scale     = gain;
+	StatLine(stream, controller, wireless);
 	const auto queued_us =
 	    wireless ? DualSenseBluetooth::Queue(stream->bluetooth, stream->buffer.data(), frames)
 	             : QueueUsbAudio(stream, frames);
@@ -456,8 +617,9 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 }
 
 bool SetVibration(int controller, uint8_t large_motor, uint8_t small_motor, uint32_t duration_ms) {
-	if (SDL_GetGamepadTypeForID(static_cast<SDL_JoystickID>(controller)) != SDL_GAMEPAD_TYPE_PS5) {
-		return false;
+	if (!IsDualSenseId(controller)) {
+		// The grips of a Steam Controller (2026) play the haptics: its rumble would fight them meanwhile.
+		return SteamGrip::Busy(controller);
 	}
 	Common::LockGuard lock(g_mutex);
 	SelectController(controller);
@@ -469,6 +631,7 @@ bool SetVibration(int controller, uint8_t large_motor, uint8_t small_motor, uint
 }
 
 void Shutdown() {
+	SteamGrip::Shutdown();
 	DualSenseBluetooth::Shutdown();
 	Common::LockGuard lock(g_mutex);
 	SelectController(-1);

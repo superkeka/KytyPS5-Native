@@ -2156,6 +2156,17 @@ void TestDirectMapQueryOffsetAndPartialMunmap() {
 	      "TryReadBacking should resolve an aliased physical offset");
 	Check(test, backing_read == backing_write,
 	      "backing reads and writes should preserve direct-memory aliasing");
+	constexpr uint64_t device_write = 0x4445564943455752ull; // "DEVICEWR"
+	uint64_t           run          = 0;
+	void* device = Libs::LibKernel::Memory::BeginDeviceWrite(base + SceKernelPageSize - 8, 3 * SceKernelPageSize, &run);
+	Check(test, device != nullptr && device != reinterpret_cast<void*>(base + SceKernelPageSize - 8) &&
+	                run == 3 * SceKernelPageSize,
+	      "a device write should get the whole contiguous range at once");
+	std::memcpy(device, &device_write, sizeof(device_write));
+	Libs::LibKernel::Memory::EndDeviceWrite(base + SceKernelPageSize - 8, sizeof(device_write));
+	Check(test, *reinterpret_cast<const uint64_t*>(base + SceKernelPageSize - 8) == device_write &&
+	                *reinterpret_cast<const uint64_t*>(alias_base + SceKernelPageSize - 8) == device_write,
+	      "a device write should show in every mapping of its bytes");
 
 	auto info = Query(test, base);
 	ExpectRange(test, info, base, base + SceKernelPageSize * 4, SceKernelProtCpuRw, 0, 1, 0, 1,
@@ -2166,6 +2177,11 @@ void TestDirectMapQueryOffsetAndPartialMunmap() {
 	        Libs::LibKernel::Memory::KernelMunmap(base + SceKernelPageSize, SceKernelPageSize),
 	        "KernelMunmap(direct middle page)");
 	ExpectUnmapped(test, base + SceKernelPageSize);
+	Check(test, Libs::LibKernel::Memory::BeginDeviceWrite(base + 64, 3 * SceKernelPageSize, &run) != nullptr &&
+	                run == SceKernelPageSize - 64,
+	      "a device write should stop at an unmapped span");
+	Check(test, Libs::LibKernel::Memory::BeginDeviceWrite(base + SceKernelPageSize, 64, &run) == nullptr,
+	      "a device write should not reach an unmapped page");
 
 	constexpr uint64_t transaction_sentinel = 0x5452414e53414354ull; // "TRANSACT"
 	constexpr uint64_t sparse_write         = 0x4e4f504152544941ull; // "NOPARTIA"
@@ -3980,6 +3996,85 @@ void TestAutomaticMemoryResidentPackingAndDemotion() {
 	CheckOk(test, UnmapAmmMemory(base, block * 16), "final unmap");
 	TestSetAutomaticResidencyHook(0, nullptr);
 	CheckOk(test, KernelCheckedReleaseDirectMemory(phys, block * 8), "release 8-block automatic pool");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
+// Thousands of maps and unmaps in any order: each map lands on the lowest address where it fits inside one resident
+// block, as a walk over all the free pages finds it.
+void TestAutomaticMemoryLowestResidentFit() {
+	using namespace Libs::LibKernel::Memory;
+	const char*        test   = "AutomaticMemoryLowestResidentFit";
+	constexpr uint64_t block  = 0x200000;
+	constexpr uint64_t unit   = 0x10000;
+	constexpr uint32_t blocks = 12;
+	constexpr uint32_t per    = block / unit;
+	constexpr uint64_t base   = kExtendedMemoryBase + 0x28000000;
+	const auto         end    = static_cast<int64_t>(KernelGetDirectMemorySize());
+	int64_t            phys   = -1;
+	CheckOk(test, AllocateDirectMemory(0, end, block * blocks, block, 0, &phys, true), "allocate the pool");
+	const auto      phys_u   = static_cast<uint64_t>(phys);
+	static uint64_t s_first  = 0;
+	static uint64_t s_mask   = 0;
+	s_first                  = phys_u / block;
+	s_mask                   = 0xb5bull; // some blocks in the middle are not resident
+	TestSetAutomaticResidencyHook(block, [](uint64_t idx) {
+		return idx >= s_first && idx - s_first < blocks && ((s_mask >> (idx - s_first)) & 1ull) != 0;
+	});
+	struct Live {
+		uint64_t vaddr, size, offset;
+	};
+	std::vector<bool> used(size_t {blocks} * per, false);
+	std::vector<Live> live;
+	uint64_t          seed = 0x9e3779b97f4a7c15ull;
+	auto              next = [&](uint64_t below) {
+        seed ^= seed << 13u;
+        seed ^= seed >> 7u;
+        seed ^= seed << 17u;
+        return seed % below;
+	};
+	uint64_t placed = 0;
+	for (uint32_t step = 0; step < 6000; step++) {
+		if (step % 500 == 499) {
+			s_mask ^= 1ull << next(blocks); // a block becomes resident, or leaves
+		}
+		const uint64_t units  = next(8) == 0 ? 1 + next(per) : 1 + next(4);
+		int64_t        expect = -1;
+		for (uint32_t b = 0; b < blocks && expect < 0; b++) {
+			uint32_t run = 0;
+			for (uint32_t u = 0; u < per && ((s_mask >> b) & 1ull) != 0 && expect < 0; u++) {
+				run = used[size_t {b} * per + u] ? 0 : run + 1;
+				if (run == units) {
+					expect = static_cast<int64_t>(b * per + u + 1 - units);
+				}
+			}
+		}
+		if (expect >= 0 && next(100) < 60) {
+			const uint64_t vaddr = base + uint64_t {step} * block;
+			CheckOk(test, MapAutomaticMemory(vaddr, units * unit, SceKernelMtypeC, SceKernelProtCpuRw), "map");
+			const uint64_t offset = Query(test, vaddr).offset;
+			Check(test, offset == phys_u + static_cast<uint64_t>(expect) * unit, "a map missed the lowest place in a resident block");
+			for (uint64_t u = 0; u < units; u++) {
+				used[static_cast<size_t>(expect) + u] = true;
+			}
+			live.push_back({vaddr, units * unit, offset});
+			placed++;
+		} else if (!live.empty()) {
+			const size_t at = next(live.size());
+			const Live   l  = live[at];
+			live[at]        = live.back();
+			live.pop_back();
+			CheckOk(test, UnmapAmmMemory(l.vaddr, l.size), "unmap");
+			for (uint64_t u = 0; u < l.size / unit; u++) {
+				used[(l.offset - phys_u) / unit + u] = false;
+			}
+		}
+	}
+	Check(test, placed > 2000, "too few maps to tell");
+	for (const auto& l: live) {
+		CheckOk(test, UnmapAmmMemory(l.vaddr, l.size), "last unmaps");
+	}
+	TestSetAutomaticResidencyHook(0, nullptr);
+	CheckOk(test, KernelCheckedReleaseDirectMemory(phys, block * blocks), "release the pool");
 	std::printf("[host]    %-48s ok\n", test);
 }
 
@@ -5992,6 +6087,7 @@ int main(int argc, char** argv) {
 		RunTest(TestAutomaticMemoryReuseAndAliases);
 		RunTest(TestAutomaticMemoryFragmentedMap);
 		RunTest(TestAutomaticMemoryResidentPackingAndDemotion);
+		RunTest(TestAutomaticMemoryLowestResidentFit);
 		RunTest(TestFragmentedMemoryPoolBacking);
 		RunTest(TestMemoryPoolMiddleDecommitAndReuse);
 		RunTest(TestMemoryPoolMultiRangeDecommit);
@@ -6156,6 +6252,7 @@ int main(int argc, char** argv) {
 	RunTest(TestAutomaticMemoryReuseAndAliases);
 	RunTest(TestAutomaticMemoryFragmentedMap);
 	RunTest(TestAutomaticMemoryResidentPackingAndDemotion);
+	RunTest(TestAutomaticMemoryLowestResidentFit);
 	RunTest(TestMemoryPoolReserveInsideReservation);
 	RunTest(TestMemoryPoolAlignmentContracts);
 	RunTest(TestProsperoSampleMemoryPoolExpandCommit);

@@ -144,6 +144,86 @@ void Convolves(uint32_t block, uint32_t ring_blocks, uint32_t filter_blocks, uin
 	std::free(time_taps);
 }
 
+// A response of a room's length, with what happens to one in play. `joined`: the ring holds that many blocks before the
+// first job. At a third of the steps the title changes one block of the response (`patched`), at half of them it clears
+// the ring, at two thirds it puts another response into the same buffer. The output stays the convolution throughout;
+// a single changed block may take up to eight jobs to show.
+void LongConvolves(uint32_t block, uint32_t ring_blocks, uint32_t filter_blocks, uint32_t steps, uint32_t joined = 0, bool changes = false) {
+	std::mt19937                          rng(block * 7u + filter_blocks * 3u + joined);
+	std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+	const size_t                          taps_size = static_cast<size_t>(filter_blocks) * block;
+	float*                                ring      = Blocks(static_cast<size_t>(ring_blocks) * block);
+	float*                                taps      = Blocks(taps_size);
+	float*                                fresh     = Blocks(block);
+	float*                                played    = Blocks(block);
+	const auto fill = [&] {
+		for (size_t i = 0; i < taps_size; i++) {
+			taps[i] = dist(rng) * 0.2f * std::exp(-3.0f * static_cast<float>(i) / static_cast<float>(taps_size));
+		}
+	};
+	fill();
+	std::vector<float> x(static_cast<size_t>(joined) * block); // all the input so far
+	for (auto& v: x) v = dist(rng);
+	for (uint32_t age = 0; age < joined; age++) { // the newest of them in slot 0, older ones after it
+		std::memcpy(ring + static_cast<size_t>(age) * block, x.data() + static_cast<size_t>(joined - 1 - age) * block, block * sizeof(float));
+	}
+	ReverbBuffer        history {ring, nullptr};
+	const ReverbBuffer* history_p = &history;
+	const void*         fresh_p   = fresh;
+	ReverbInput         input {block, ring_blocks, 1, 1, 0, joined, &history_p, &fresh_p};
+	ReverbBuffer        tap_buffer {taps, nullptr};
+	const ReverbBuffer* tap_p = &tap_buffer;
+	ReverbFilter        filter {block, filter_blocks, 1, 1, nullptr, &tap_p};
+	void*               played_p = played;
+	ReverbOutput        output {block, 1, &played_p, &played_p};
+	const void*         filters[1] = {&filter};
+	void*               outputs[1] = {&output};
+	const float         gain       = 0.75f;
+	double              worst = 0.0, peak = 0.0;
+	uint32_t            settle = 0; // the steps a changed block may still take to show
+	for (uint32_t n = 0; n < steps; n++) {
+		if (changes && n == steps / 3) {
+			for (uint32_t i = 0; i < block; i++) taps[static_cast<size_t>(filter_blocks - 3) * block + i] = dist(rng) * 0.2f;
+			settle = 8;
+		}
+		if (changes && n == steps / 2) {
+			input.current_block    = 0;
+			input.available_blocks = 0;
+			x.clear();
+		}
+		if (changes && n == steps * 2 / 3) {
+			fill();
+		}
+		const bool silence = n % 40 >= 30; // (longer than a group)
+		for (uint32_t i = 0; i < block; i++) fresh[i] = silence ? 0.0f : dist(rng);
+		x.insert(x.end(), fresh, fresh + block);
+		Check(Acm::AcmConvReverbSharedInput(nullptr, 1, &input, 1, filters, &gain, outputs) == 0, "AcmConvReverbSharedInput");
+		Acm::AcmBatchId batch = 0;
+		Check(Acm::AcmBatchStartBuffers(1, 0, nullptr, nullptr, &batch) == 0, "AcmBatchStartBuffers");
+		Check(Acm::AcmBatchWait(1, batch, 0) == 0, "AcmBatchWait");
+		if (settle != 0) {
+			settle--;
+			continue;
+		}
+		for (uint32_t i = 0; i < block; i += 5) {
+			const size_t t      = x.size() - block + i;
+			double       expect = 0.0;
+			for (size_t m = 0; m < taps_size && m <= t; m++) expect += static_cast<double>(taps[m]) * x[t - m];
+			expect *= gain;
+			worst = std::max(worst, std::fabs(expect - played[i]));
+			peak  = std::max(peak, std::fabs(expect));
+		}
+	}
+	std::printf("long: block %u, ring %u (%u held), filter %u blocks, %u steps%s: peak %.3f, worst error %.3g\n", block, ring_blocks, joined,
+	            filter_blocks, steps, changes ? ", changed in play" : "", peak, worst);
+	Check(peak > 0.1, "the reference is not silent");
+	Check(worst < 1e-4 * peak, "the output is the convolution");
+	std::free(ring);
+	std::free(taps);
+	std::free(fresh);
+	std::free(played);
+}
+
 void EvictionKeepsConvolutionExact() {
 	// Exercise >256 unique history/filter addresses so LRU eviction runs and verify recomputation stays exact.
 	constexpr uint32_t block  = 128;
@@ -199,6 +279,12 @@ int main() {
 	Convolves(128, 16, 3, 50, 0.25f); // (another block size)
 	Convolves(512, 4, 4, 12, 1.0f);
 	Convolves(256, 8, 5, 40, 0.5f, true); // (the descriptors cleared between the job and its batch)
+	LongConvolves(256, 48, 48, 130);
+	LongConvolves(256, 70, 37, 110);          // (the last group of the filter is not whole)
+	LongConvolves(128, 61, 61, 200, 0, true); // (nor is the ring a whole number of groups)
+	LongConvolves(256, 48, 40, 120, 48);      // (a full ring from before the first job)
+	LongConvolves(256, 50, 40, 150, 13, true);
+	LongConvolves(1024, 26, 26, 70);
 	EvictionKeepsConvolutionExact();
 	std::printf("AcmConvReverbTests: ok\n");
 	return 0;

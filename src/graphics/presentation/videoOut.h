@@ -34,8 +34,14 @@ public:
 
 	int  SubmitFlipFromGpu(Graphics::CommandBuffer& buffer, int handle, int index, int flip_mode,
 	                       int64_t flip_arg, uint64_t& request_id);
-	void PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& buffer);
+	// False: the request's frame was prepared ahead (PrepareFlipAhead); nothing went into `buffer`, and
+	// CompleteFlip may follow at once instead of waiting for the buffer.
+	bool PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& buffer);
 	void CompleteFlip(uint64_t request_id);
+	// GPU thread, for EopFlipAhead: copies the frame of the reserved EOP flip with interrupt context `ctx` into
+	// `buffer` (true when it did). DrawFlipAhead follows the buffer's submission and draws the swapchain image.
+	bool PrepareFlipAhead(uint32_t ctx, Graphics::CommandBuffer& buffer);
+	void DrawFlipAhead();
 	// `on_gpu_thread`: the GPU thread waits (PrepareVideoOutFlip), where a port full of CPU flips
 	// that only it can prepare is a deadlock; another thread just waits.
 	void WaitForSubmitSlot(int handle, bool on_gpu_thread = true);
@@ -61,6 +67,12 @@ public:
 	// reserved EOP flip, whose preparation is then queued on the GPU thread (false too when the GPU
 	// is shutting down and drops it).
 	bool EopFlip(uint32_t ctx);
+	// Native rendering, from the pipeline's worker once it has queued the command buffer that ends in the release
+	// of the reserved EOP flip `ctx`, and before it queues anything else: the presenter's passes for that flip
+	// are queued now, so the GPU runs them right behind the frame. Returns when they are queued (false when the
+	// GPU thread did not get to it in time, or is shutting down). The flip is shown as before, from its
+	// interrupt (EopFlip) at its vblank.
+	bool EopFlipAhead(uint32_t ctx);
 	// Whether `addr` lies in some port's buffer labels, and which.
 	bool IsBufferLabel(uint64_t addr, int* handle, int* index);
 

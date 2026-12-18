@@ -303,6 +303,28 @@ template void PageManager::UpdatePageWatchers<true, false>(uint64_t, uint64_t);
 template void PageManager::UpdatePageWatchers<false, true>(uint64_t, uint64_t);
 template void PageManager::UpdatePageWatchers<false, false>(uint64_t, uint64_t);
 
+bool PageManager::IsWatched(uint64_t vaddr, uint64_t size) const noexcept {
+	const uint64_t end = vaddr + size;
+	if (size == 0 || end < vaddr || end > ADDRESS_SIZE) {
+		return false;
+	}
+	for (uint64_t base = vaddr & ~(REGION_SIZE - 1); base < end; base += REGION_SIZE) {
+		auto* region = m_impl->FindRegion(base);
+		if (region == nullptr) {
+			continue;
+		}
+		const size_t first = (std::max(vaddr, base) - base) / PAGE_SIZE;
+		const size_t last  = (std::min(end, base + REGION_SIZE) - 1 - base) / PAGE_SIZE;
+		SpinGuard    lock(region->lock);
+		for (size_t page = first; page <= last; ++page) {
+			if (region->pages[page].write_watchers != 0 || region->pages[page].access_watchers != 0) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 template <bool track, bool is_read>
 void PageManager::UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& mask) {
 	const auto start_range = mask.FirstRange();

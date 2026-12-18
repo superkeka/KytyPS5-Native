@@ -285,6 +285,50 @@ void Mp3MatchesPerFrameConversion(const uint8_t* data, size_t size, uint32_t cha
 	AjmInstanceDestroy(1, instance);
 }
 
+// An instance made after others are gone takes over an opened decoder: it starts as a new one does, whatever the last
+// stream was and however it ended.
+void ReusedDecodersStartAnew() {
+	const auto voice = EncodeOpus(1, OPUS_APPLICATION_VOIP, 16000, 960, 60, 21);
+	const auto music = EncodeOpus(1, OPUS_APPLICATION_AUDIO, 96000, 960, 60, 22);
+	for (const auto* stream: {&voice, &music, &music, &voice, &voice}) {
+		std::vector<uint8_t> expected;
+		ReferenceOpus        reference(1);
+		reference.Decode(*stream, 0, stream->size(), AjmSampleEncoding::Float, expected);
+		const auto           instance = CreateInstance(CODEC_OPUS, 1, AjmSampleEncoding::Float);
+		std::vector<uint8_t> actual;
+		AjmDecodeOpus(instance, *stream, 0, stream->size(), 4, actual);
+		Check(actual == expected, "a reused Opus decoder decodes as a new one");
+		// It goes after a broken packet.
+		std::vector<uint8_t> broken(stream->begin(), stream->begin() + static_cast<std::ptrdiff_t>(SkipPackets(*stream, 0, 1)));
+		for (size_t i = 3; i < broken.size(); i++) {
+			broken[i] = static_cast<uint8_t>(i * 37);
+		}
+		std::vector<uint8_t> pcm(2880 * 8);
+		DecodeResult         result {};
+		Batch                batch;
+		AjmBatchJobDecode(&batch.info, instance, broken.data(), broken.size(), pcm.data(), pcm.size(), &result);
+		batch.Run();
+		AjmInstanceDestroy(1, instance);
+	}
+	const struct {
+		const uint8_t* data;
+		size_t         size;
+		uint32_t       channels;
+	} mp3[] {{kAjmMp3Stereo48k, sizeof(kAjmMp3Stereo48k), 2}, {kAjmMp3Mono24k, sizeof(kAjmMp3Mono24k), 1}};
+	for (const int which: {0, 1, 1, 0}) {
+		const auto& stream = mp3[which];
+		// An instance that goes halfway through a frame.
+		const auto           cut = CreateInstance(CODEC_MP3, stream.channels, AjmSampleEncoding::S16);
+		std::vector<uint8_t> pcm(stream.size * 64);
+		DecodeResult         result {};
+		Batch                batch;
+		AjmBatchJobDecode(&batch.info, cut, stream.data, stream.size / 2 + 13, pcm.data(), pcm.size(), &result);
+		batch.Run();
+		AjmInstanceDestroy(1, cut);
+		Mp3MatchesPerFrameConversion(stream.data, stream.size, stream.channels, AjmSampleEncoding::S16);
+	}
+}
+
 void JobsRunWhenTheBatchStarts() {
 	const auto   stream   = EncodeOpus(2, OPUS_APPLICATION_AUDIO, 64000, 960, 2, 3);
 	const auto   instance = CreateInstance(CODEC_OPUS, 2, AjmSampleEncoding::S16);
@@ -539,6 +583,7 @@ int main(int argc, char** argv) {
 		Mp3MatchesPerFrameConversion(kAjmMp3Stereo48k, sizeof(kAjmMp3Stereo48k), 2, encoding);
 		Mp3MatchesPerFrameConversion(kAjmMp3Mono24k, sizeof(kAjmMp3Mono24k), 1, encoding);
 	}
+	ReusedDecodersStartAnew();
 	JobsRunWhenTheBatchStarts();
 	ParallelBatchesMatchSequential();
 	InstanceIds();

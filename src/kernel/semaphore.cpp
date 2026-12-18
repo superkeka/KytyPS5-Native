@@ -62,8 +62,8 @@ private:
 
 	void AddWaiter(WaitingThread* waiter);
 	void RemoveWaiter(WaitingThread* waiter);
-	void WakeWaiters();
-	void ReleaseAll(Result result);
+	void WakeWaiters(WaitWakes* wakes);
+	void ReleaseAll(Result result, WaitWakes* wakes);
 
 	std::mutex                  m_mutex;
 	std::string                 m_name;
@@ -79,9 +79,10 @@ private:
 
 KernelSemaPrivate::~KernelSemaPrivate() {
 	{
+		WaitWakes       wakes;
 		std::lock_guard lock(m_mutex);
 		m_status = Status::Deleted;
-		ReleaseAll(Result::Deleted);
+		ReleaseAll(Result::Deleted, &wakes);
 	}
 	while (m_inside.load(std::memory_order_acquire) > 0) {
 		Common::Thread::SleepMicro(10);
@@ -89,16 +90,17 @@ KernelSemaPrivate::~KernelSemaPrivate() {
 }
 
 // Under m_mutex: every waiter leaves with `result` (a cancel, a delete).
-void KernelSemaPrivate::ReleaseAll(Result result) {
+void KernelSemaPrivate::ReleaseAll(Result result, WaitWakes* wakes) {
 	auto waiters = std::move(m_waiting_threads);
 	m_waiting_threads.clear();
 	for (auto* waiter: waiters) {
 		waiter->result = result;
-		waiter->slot.Release();
+		wakes->Release(&waiter->slot);
 	}
 }
 
 KernelSemaPrivate::Result KernelSemaPrivate::Cancel(int set_count, int* num_waiting_threads) {
+	WaitWakes       wakes;
 	std::lock_guard lock(m_mutex);
 
 	if (set_count > m_max_count) {
@@ -115,12 +117,13 @@ KernelSemaPrivate::Result KernelSemaPrivate::Cancel(int set_count, int* num_wait
 
 	m_count = (set_count < 0 ? m_init_count : set_count);
 
-	ReleaseAll(Result::Canceled);
+	ReleaseAll(Result::Canceled, &wakes);
 
 	return Result::Ok;
 }
 
 KernelSemaPrivate::Result KernelSemaPrivate::Signal(int signal_count) {
+	WaitWakes       wakes;
 	std::lock_guard lock(m_mutex);
 
 	if (m_status == Status::Deleted) {
@@ -133,7 +136,7 @@ KernelSemaPrivate::Result KernelSemaPrivate::Signal(int signal_count) {
 
 	m_count += signal_count;
 
-	WakeWaiters();
+	WakeWaiters(&wakes);
 
 	return Result::Ok;
 }
@@ -158,7 +161,7 @@ void KernelSemaPrivate::RemoveWaiter(WaitingThread* waiter) {
 	}
 }
 
-void KernelSemaPrivate::WakeWaiters() {
+void KernelSemaPrivate::WakeWaiters(WaitWakes* wakes) {
 	for (auto it = m_waiting_threads.begin(); it != m_waiting_threads.end() && m_count > 0;) {
 		WaitingThread* waiter = *it;
 		if (waiter->need_count > m_count) {
@@ -168,7 +171,7 @@ void KernelSemaPrivate::WakeWaiters() {
 		m_count -= waiter->need_count;
 		waiter->result = Result::Ok;
 		it             = m_waiting_threads.erase(it);
-		waiter->slot.Release();
+		wakes->Release(&waiter->slot);
 	}
 }
 

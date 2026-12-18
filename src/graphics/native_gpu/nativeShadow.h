@@ -8,12 +8,12 @@
 #include <vector>
 
 // Shadow-mode native GPU submission for the BC-250. Called from Kyty's DCB submit path, it reads
-// the guest draw command buffer, translates it to a native amdgpu IB and submits it to the gfx
+// the guest draw command buffer, forwards it to a native amdgpu IB and submits it to the gfx
 // ring alongside Kyty's normal Vulkan path, purely to measure whether native frames complete.
 //
 // It is a no-op unless BOTH env switches are set:
 //   KYTY_NATIVE_GPU_GEM=1    guest memory is backed by amdgpu GEM buffers and bound into the GPU VM
-//   KYTY_NATIVE_GPU_SHADOW=1 translate and submit each DCB natively
+//   KYTY_NATIVE_GPU_SHADOW=1 forward and submit each DCB natively
 //
 // Diagnostics: KYTY_NATIVE_GPU_STATS=1 logs pipeline statistics (vertices, primitives, pixel shader
 // invocations) of the first frames with draws; KYTY_NATIVE_GPU_DUMP_REGS=<frame> writes the
@@ -27,16 +27,6 @@ namespace Libs::Graphics::NativeGpu {
 // On the PS5's APU (BC-250, PS5 under Linux) turns native mode on unless the switches are set by hand
 // or KYTY_NATIVE_GPU=0 (nativeDefaults.cpp). Called first in main.
 void ApplyNativeDefaults();
-
-// Translates and natively submits one guest DCB in shadow mode. Does nothing unless enabled. On a
-// GPU timeout or context reset it disables itself for the rest of the run.
-void ShadowSubmitDcb(const uint32_t* dcb, uint32_t size_in_dwords);
-
-// The same for an asynchronous compute buffer (KYTY_NATIVE_GPU_ACB=1, or "dry" to only translate
-// and report). ACBs run on the gfx ring in guest submission order with the DCBs, unless
-// KYTY_NATIVE_GPU_ACB_RINGS=1 (with native labels): then each guest compute queue is a compute
-// ring and waits between the rings are real GPU waits.
-void ShadowSubmitAcb(const uint32_t* acb, uint32_t size_in_dwords);
 
 // Guest queues: 0x20 + n (7 pipes x 8 queues) are a title's compute queues, any other number a graphics
 // queue. kGuestAgrQueue is the title's second graphics ring, the one the PS5 kernel gives it next to the
@@ -72,6 +62,10 @@ void ShadowSetFlipHost(std::function<void(int handle, int index, int flip_mode, 
 // The EOP flip order (VideoOutDriver::EopFlipOrder: how many SetFlip releases have run), which the tracker puts into
 // WaitUntilSafeForRendering's padding before Kyty's command processor runs it, from the tracker thread.
 void ShadowSetEopFlipOrderHost(std::function<uint64_t()> order);
+// From the pipeline's worker, once the buffer that ends in the release of the EOP flip with interrupt context `ctx` is
+// on the GPU and before anything else is queued: the host queues that flip's own GPU passes (the copy of its frame),
+// which then run right behind the frame. Returns when they are queued.
+void ShadowSetFlipAheadHost(std::function<bool(uint32_t ctx)> ahead);
 
 // Guest memory rendered natively, as pieces of exported GPU buffers (dma-buf fd, buffer size, offset,
 // length), so Kyty's presenter can copy a surface on the GPU instead of reading it on the CPU. False
@@ -86,7 +80,7 @@ bool ShadowDmabufPieces(uint64_t vaddr, uint64_t size, std::vector<NativeDmabufP
 
 // A video-out buffer registered with DCC: in native primary mode (KYTY_NATIVE_GPU_GEM and
 // KYTY_NATIVE_GPU_PRIMARY, unless KYTY_NATIVE_GPU_DISPLAY_DCC=1) the presenter takes it as uncompressed; true then.
-// The buffer has a plain copy for that (ShadowAddDisplayCopy), or else the translator draws it without DCC.
+// The buffer has a plain copy for that (ShadowAddDisplayCopy), or else the forwarder draws it without DCC.
 bool ShadowDisplayWithoutDcc(uint64_t addr, uint64_t size);
 
 // A video-out buffer the presenter takes from a plain copy (DisplayCopyMode). The PS5's display engine
@@ -119,6 +113,10 @@ void ShadowRemoveDisplayCopy(uint64_t label);
 // (a title may register one buffer under several indices, with different formats: the label tells them apart). The
 // copy pass goes before the RELEASE_MEM that raises that context, whatever label it writes.
 void ShadowNoteFlipContext(uint32_t ctx, uint64_t label);
+// ShadowDisplayPlain's answer without running or taking anything, for a flip whose frame is copied ahead of its
+// release: 1 when the flip's command buffer carried the copy pass (`*plain`: the plain buffer), 0 when the buffer has
+// no plain copy and is presented as it is, -1 when the pass would have to run as a job of its own.
+int ShadowDisplayPlainCarried(uint64_t label, uint32_t ctx, uint64_t* plain);
 // A flip of the video-out buffer with flip label `label`, whose request has interrupt context `ctx`: true, with the
 // plain buffer to present. The flip's command buffer carried the copy pass, or (a flip submitted from the CPU has no
 // packet to put it in front of) the pass runs now as a job of its own and is waited for.
@@ -166,6 +164,11 @@ void ShadowFlipStats(double present_seconds);
 // KYTY_NATIVE_GPU_FLIP_TRACE: the title has just submitted a DCB (agc), before the pipeline takes it.
 void ShadowNoteDcbSubmit();
 
+// The title's call that sets the REWIND at `cmd` valid (RewindPatchSetRewindState): wakes the pipeline's worker if it waits
+// for that one (the rest of a graphics buffer behind it), instead of its poll finding it. Nothing otherwise: a title sets
+// tens of them a frame on the threads that build it.
+void ShadowRewindSet(const uint32_t* cmd);
+
 // Stops the title's native GPU work where it stands before the process goes (the game menu's exit,
 // exec, a fatal error; SIGTERM, SIGINT and SIGHUP do it themselves), as the PS5 kernel stops a title's
 // queues: left on the rings, a job waiting for a label nobody will write times out, and the GPU reset
@@ -189,9 +192,7 @@ void ShadowToggleNativeFrames();
 // native path is not active, e.g. after it disabled itself, so Kyty falls back to rendering.
 // KYTY_NATIVE_GPU_NULL=1 makes it true with nothing rendering at all, for CPU-side measurements.
 bool PrimaryRendering();
-// KYTY_NATIVE_GPU_LOD_STATS=1: the native path runs GET_LOD_STATS, so Kyty must not fill the buffer.
-bool NativeLodStats();
-// KYTY_LOD_STATS_MODE=usage (the default) or =banks, or KYTY_LOD_STATS_LOG=N: the translator collects
+// KYTY_LOD_STATS_MODE=usage (the default) or =banks, or KYTY_LOD_STATS_LOG=N: the forwarder collects
 // the counter banks of the T#s each draw and dispatch reaches (MIP_STATS_CNT_EN, word6[7:0]).
 bool LodBankScanOn();
 // The banks seen before the GET_LOD_STATS packet that writes `addr`, once per packet; false when the
@@ -204,7 +205,7 @@ void LodStatsTrapArm(uint64_t addr, uint64_t size);
 bool LodStatsTrapFault(uint64_t vaddr, uint64_t pc, bool write, void* native_context);
 // KYTY_CMD_TRAP=1 with the control socket's "wtrap N" (diagnostics): CPU writes to guest command memory traced for N
 // flips (see CmdTrapOnFlip); =hle traces libSceAgc's SH register setters instead. KYTY_CMD_PROBE adds hardware
-// breakpoints on program code, or write watches on data, for the same window. CmdTrapNote: a range FlattenIndirectBuffers read as commands; CmdTrapSetCode: the program's code.
+// breakpoints on program code, or write watches on data, for the same window. CmdTrapNote: a range that runs as commands; CmdTrapSetCode: the program's code.
 bool CmdTrapOn();
 void CmdTrapDemand(uint32_t flips);
 void CmdTrapNote(uint64_t va, uint64_t bytes);

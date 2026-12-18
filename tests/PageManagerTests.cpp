@@ -236,10 +236,14 @@ void TestWatchAndUnwatch(uint64_t base = 0x0000000200010000ull) {
   manager.UpdatePageWatchers<true>(address, page_size);
   Check(Protection(memory) == PAGE_READONLY && IsWritable(memory + page_size),
         "write watch installed incorrect protections");
+  Check(manager.IsWatched(address, 1) && manager.IsWatched(address - 1, page_size) &&
+            !manager.IsWatched(address + page_size, page_size),
+        "a watched page was not reported");
   Check(g_protection_calls != 0,
         "watch protection bypassed the address-space owner callback");
   manager.UpdatePageWatchers<false>(address, page_size);
   Check(IsWritable(memory), "write unwatch did not restore access");
+  Check(!manager.IsWatched(address, page_size * 2), "an unwatched page was reported");
   Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
 }
 

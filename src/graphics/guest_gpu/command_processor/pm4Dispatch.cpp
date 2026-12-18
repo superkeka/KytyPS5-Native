@@ -95,6 +95,7 @@ constexpr auto MakeCustomOpcodeDispatchTable() {
 	table[Pm4::R_POP_MARKER]     = CpOpPopMarker;
 	table[Pm4::R_CONTEXT_STATE]  = CpOpContextState;
 	table[Pm4::R_PSSR]           = CpOpPssr;
+	table[Pm4::R_WAIT_SAFE]      = CpOpWaitSafe;
 
 	return table;
 }

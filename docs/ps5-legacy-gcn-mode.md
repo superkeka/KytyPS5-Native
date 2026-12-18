@@ -2,17 +2,16 @@
 
 How the PS5 runs PS4 (GCN, gfx7) titles on its RDNA GPU, and whether the BC-250 (the same Oberon
 silicon, `1002:13fe`, gfx1013) can do the same for Kyty's native backend. Public sources and AMD's
-own headers, plus conclusions from studying the PS5 kernel (no Sony code or data here). Guesses are
-marked **guess**.
+own headers. Guesses are marked **guess**.
 
 ## Summary
 
 - The PS5 does not recompile PS4 shaders. Compatibility is a hardware mode organised as GPU
-  **generations**: gen0 = PS4, gen1 = PS4 Pro, gen2 = PS5 (gen3 = PS5 Pro). To switch, the kernel stops
+  **generations**: gen0 = PS4, gen1 = PS4 Pro, gen2 = PS5 (gen3 = PS5 Pro). To switch, the PS5 stops
   and resets the CP, writes the generation into GRBM registers absent from Linux's headers, and loads
   **a separate CP microcode (PFP, ME, CE, MEC) for the older generation**. The system compositor's pipe
   stays native while the game's pipe runs the old generation. Clocks ("Boost mode") come from SMU
-  power profiles, not from the GPU block. The kernel writes no CU masks on a switch.
+  power profiles, not from the GPU block. No CU masks are written on a switch.
 - AMD's public gfx10.1 headers keep traces of it, gone in gfx10.3: `SQ_WAVE_HW_ID2.COMPAT_LEVEL`
   (bits 30:29, a per-wave compatibility level), `SQ_WAVE_HW_ID_LEGACY` (a GCN-style HW_ID layout) and
   `CC_GC_SHADER_ARRAY_CONFIG_GEN0.GEN0_INACTIVE_CU` (a separate inactive-CU mask for gen0). **Guess**: in
@@ -20,8 +19,8 @@ marked **guess**.
 - A gfx7 binary does not run on the gfx10 decoder as is: many encodings match, but 13 VOP2 opcodes
   mean other instructions (silent corruption, not a fault), scalar memory is encoded differently
   (SMRD vs SMEM), descriptors are laid out differently, and stores need the separate `vscnt` wait.
-- For the BC-250 the PS5 way needs the old-generation CP microcode, which only Sony's kernel has: that
-  rules it out for boards without Sony files, besides the risk of poking the CP. Whether the legacy
+- For the BC-250 the PS5 way needs the old-generation CP microcode, which is not public: that rules it
+  out, besides the risk of poking the CP. Whether the legacy
   logic survives in BC-250 silicon is unknown; read-only checks below would tell.
 
 ## Public facts
@@ -55,11 +54,11 @@ marked **guess**.
 ## What it means for Kyty on the BC-250
 
 - Hardware path (as the PS5): write the generation, load legacy CP microcode, rely on SQ/TA running
-  gfx7 ISA and descriptors. Needs Sony's microcode (excluded for boards without Sony files), unknown
+  gfx7 ISA and descriptors. Needs microcode that is not public (so excluded), unknown
   fuse state, and touching the CP with `gpu_recovery=0` likely ends in a hard reset. High research
   interest, low practical value.
 - Software path: shadPS4 (GCN to SPIR-V on RADV) already runs PS4 titles on the BC-250 with nothing
-  from Sony. For the native backend: static gfx7 to gfx10 translation (SMRD to SMEM, the 13 VOP2
+  but the game. For the native backend: static gfx7 to gfx10 translation (SMRD to SMEM, the 13 VOP2
   remaps, expanding removed instructions, `s_waitcnt_vscnt`, descriptor rewriting at bind) plus Gnm
   PM4 to gfx10. Feasible but a project of its own, and PS4 titles are light for this board anyway.
 
@@ -77,7 +76,7 @@ marked **guess**.
    native wave's `COMPAT_LEVEL` [30:29]; and a raw `s_getreg` with id 4 (GCN-style HW_ID).
 
 Writing `0x203a`/`0x2048..` is deliberately not listed: without legacy CP microcode it means nothing,
-and with it needs Sony files and risks a hard reset.
+and with it risks a hard reset.
 
 ## Sources
 

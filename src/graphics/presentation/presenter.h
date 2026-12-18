@@ -35,6 +35,13 @@ public:
 	[[nodiscard]] bool           IsHdrSupported() const noexcept;
 	[[nodiscard]] bool           NeedsSystemOverlayRefresh() const noexcept;
 	[[nodiscard]] RenderContext& Renderer() const noexcept;
+	// GPU thread, right after the command buffer that holds `frame`'s copy was submitted; takes present_mutex.
+	// Draws the swapchain image of a main-layer flip that is still to be shown, so that its pass is queued
+	// with the copy; Present then only hands the image over.
+	void                         RenderAhead(Frame& frame);
+	// Whether PrepareFrame would read this surface on the GPU (in place, as the native path rendered it),
+	// not through the CPU.
+	[[nodiscard]] bool           SourceOnGpu(const ImageInfo& info) const;
 	void                         Present(Frame& frame);
 	void                         Present(std::span<const Layer> layers);
 	void                         ClearLayer(int bus);

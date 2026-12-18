@@ -8795,7 +8795,7 @@ ResourcePlan ConditionalBufferPlan(ConditionalBufferUse use) {
 
 void TestConditionalBufferMaterialization() {
   auto plan = ConditionalBufferPlan(ConditionalBufferUse::Optional);
-  // GTA III leaves packet words in s[12:15] when its scalar control word is zero.
+  // A title may leave packet words in s[12:15] when its scalar control word is zero.
   std::array<uint32_t, 8> user_data{
       0x1000, 16u << 16u, 1, 0x4dfac,
       0xc0107600, 0x8c, 0x97730000, 0x100020};

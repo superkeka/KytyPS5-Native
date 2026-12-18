@@ -3,6 +3,7 @@
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "graphics/native_gpu/nativePm4.h"
+#include "graphics/native_gpu/nativeSafeForms.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
@@ -47,10 +48,11 @@ constexpr uint32_t NormalizeRegisterOffset(uint32_t raw_offset) {
 	return raw_offset & ~RegisterSelectorMask;
 }
 
-// Kyty's CP is the native backend's safety net: a buffer the translator refuses comes here. libSceAgc's reset
-// defaults (AgcDcbResetQueue ops 2, 4 and 0x800) hold every SH and UCONFIG register's PS5 default, many of them state
-// this CP does not model (CU masks, power and GDS registers), so an unknown register in those tables is skipped with
-// a log once per offset instead of ending the process. KYTY_CP_STRICT_REGS=1 ends it on any unknown register again.
+// Kyty's CP is the native backend's safety net: a buffer the translator refuses comes here. libSceAgc's default tables
+// (a context-state op, AgcDcbResetQueue ops 1, 2, 4 and 0x800) hold every context, SH and UCONFIG register's PS5 default,
+// many of them state this CP does not model (CU masks, power and GDS registers, the clear state), so an unknown register
+// that those tables carry is skipped with a log once per offset instead of ending the process, in any table.
+// KYTY_CP_STRICT_REGS=1 ends it on any unknown register again.
 bool CpStrictRegs() {
 	static const bool strict = [] {
 		const char* v = std::getenv("KYTY_CP_STRICT_REGS");
@@ -59,20 +61,20 @@ bool CpStrictRegs() {
 	return strict;
 }
 
-bool CpSkipResetTableRegister(const char* space, const void* table, uint32_t offset, uint32_t value) {
-	if (CpStrictRegs() || !Gen5::AgcIsResetTable(table)) {
+bool CpSkipResetTableRegister(const char* space, uint32_t offset, uint32_t value) {
+	if (CpStrictRegs() || !Gen5::AgcIsDefaultTableRegister(space[0] == 'c' ? 0 : space[0] == 's' ? 1 : 2, offset)) {
 		return false;
 	}
 	static std::bitset<0x8000> logged;
 	static std::atomic_flag    lock = ATOMIC_FLAG_INIT;
-	const uint32_t             key  = (space[0] == 'u' ? 0x4000u : 0u) | (offset & 0x3fffu);
+	const uint32_t             key  = (space[0] == 'u' ? 0x4000u : space[0] == 'c' ? 0x2000u : 0u) | (offset & 0x1fffu);
 	while (lock.test_and_set(std::memory_order_acquire)) {
 	}
 	const bool first = !logged.test(key);
 	logged.set(key);
 	lock.clear(std::memory_order_release);
 	if (first) {
-		Log::WriteToConsoleAndLog(fmt::sprintf("\t cp: skipping %s register 0x%03x = 0x%08x of libSceAgc's reset defaults "
+		Log::WriteToConsoleAndLog(fmt::sprintf("\t cp: skipping %s register 0x%03x = 0x%08x of libSceAgc's default tables "
 		                                       "(not modelled)\n",
 		                                       space, offset, value));
 	}
@@ -528,10 +530,6 @@ KYTY_CP_OP_PARSER(CpOpGetLodStats) {
 	auto*      dst         = reinterpret_cast<void*>((buffer[1] & 0xffffffc0u) |
 	                                                 (static_cast<uint64_t>(buffer[2]) << 32u));
 
-	// The BC-250 native path ran the packet on the GPU, which wrote the real statistics.
-	if (NativeGpu::NativeLodStats() && NativeGpu::PrimaryRendering()) {
-		return 4;
-	}
 	if (Config::LodStatsEnabled()) {
 		// Bit 18 or 19 resets the counters after the report.
 		cp.GetLodStats(static_cast<volatile uint32_t*>(dst), buffer_size, (buffer[3] & 0xc0000u) != 0);
@@ -539,7 +537,7 @@ KYTY_CP_OP_PARSER(CpOpGetLodStats) {
 	}
 
 	// Games stream texture mips by these statistics: a 64-byte header, then one 8-byte record per
-	// counter bank (T# word6[7:0], 256 banks). The streamer (ASTRO BOT eboot 0x907021120) coarsens a
+	// counter bank (T# word6[7:0], 256 banks). The streamer coarsens a
 	// texture when the record is "no data" with a zero sample count, and keeps full detail when the
 	// record is "no data" with a non-zero count, which is what a 0xff fill looks like.
 	// KYTY_LOD_STATS_MODE:
@@ -1208,9 +1206,6 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 	if (indirect_buffer == nullptr) {
 		EXIT("indirect CX registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
 	}
-	// libSceAgc's default context (a context-state clear) holds every register's default, many of them
-	// state Kyty does not model; those are left out here.
-	const bool defaults = Gen5::AgcIsDefaultContextTable(indirect_buffer);
 	for (uint32_t i = 0; i < indirect_num_dw; i++, indirect_buffer += 2) {
 		// Keep the encoded offset for packet control values, and use the normalized offset
 		// only for register dispatch.
@@ -1255,7 +1250,7 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 				}
 				continue;
 			}
-			if (defaults) {
+			if (CpSkipResetTableRegister("cx", cmd_offset, value)) {
 				continue;
 			}
 			EXIT("unknown cx reg at %05" PRIx32 ": 0x%" PRIx32 "\n", num_dw - dw, cmd_offset);
@@ -1302,8 +1297,7 @@ KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 
 		auto pfunc = g_hw_sh_indirect_func[cmd_offset];
 
-		if (pfunc == nullptr && CpSkipResetTableRegister("sh", reinterpret_cast<const void*>(indirect_address),
-		                                                 cmd_offset, value)) {
+		if (pfunc == nullptr && CpSkipResetTableRegister("sh", cmd_offset, value)) {
 			continue;
 		}
 		if (pfunc == nullptr) {
@@ -1356,7 +1350,7 @@ KYTY_CP_OP_PARSER(CpOpIndirectUcRegs) {
 
 		auto pfunc = g_hw_uc_indirect_func[cmd_offset & (Pm4::UC_NUM - 1)];
 
-		if (pfunc == nullptr && CpSkipResetTableRegister("uc", indirect_buffer - i * 2, cmd_offset, value)) {
+		if (pfunc == nullptr && CpSkipResetTableRegister("uc", cmd_offset, value)) {
 			continue;
 		}
 		if (pfunc == nullptr) {
@@ -1379,37 +1373,7 @@ KYTY_CP_OP_PARSER(CpOpNop) {
 	auto r = KYTY_PM4_R(cmd_id);
 
 	if (r == Pm4::R_ZERO) {
-		const auto body_dw = KYTY_PM4_LEN(cmd_id) - 1u;
-		// The padding of libSceAgc's WaitUntilSafeForRendering: the wait for the display buffer, in
-		// place of the WAIT_REG_MEM_64 on its label (CpOpWaitRegMem64). SetFlip's padding
-		// (Pm4::KYTY_FLIP_PAD_MAGIC) is only padding: its RELEASE_MEM's interrupt flips.
-		if (body_dw >= 5u && body_dw < dw && buffer[0] == Pm4::KYTY_WAIT_FLIP_PAD_MAGIC &&
-		    static_cast<int32_t>(buffer[2]) >= 0) {
-			const uint64_t watermark = buffer[3] | (static_cast<uint64_t>(buffer[4]) << 32u);
-			uint64_t       eop_mark  = UINT64_MAX;
-			if (body_dw >= 7u) {
-				// On the PS5 the wait reads the label at its place in GPU order: only flips whose
-				// RELEASE_MEM ran before it have written 1. body[5..6] is that place in VideoOut's order
-				// of flip releases (EopFlipOrder()); all ones = not yet taken. The first time this
-				// command processor reaches the pad it takes it and stores it into the pad (Sony leaves
-				// the padding unwritten), so a re-run after SuspendPm4 checks against the same mark.
-				eop_mark = buffer[5] | (static_cast<uint64_t>(buffer[6]) << 32u);
-				if (eop_mark == UINT64_MAX) {
-					eop_mark   = cp.VideoOutEopFlipOrder();
-					auto* body = const_cast<uint32_t*>(buffer);
-					body[5]    = static_cast<uint32_t>(eop_mark);
-					body[6]    = static_cast<uint32_t>(eop_mark >> 32u);
-				}
-			}
-			// Once the wait has passed the mark goes back to all ones: a later run of the same command buffer
-			// takes its own place in GPU order.
-			if (cp.WaitFlipDone(buffer[1], buffer[2], watermark, eop_mark) && body_dw >= 7u) {
-				auto* body = const_cast<uint32_t*>(buffer);
-				body[5]    = 0xffffffffu;
-				body[6]    = 0xffffffffu;
-			}
-		}
-		return body_dw;
+		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
 
 	auto cp_op = g_cp_op_custom_func[r];
@@ -1421,6 +1385,28 @@ KYTY_CP_OP_PARSER(CpOpNop) {
 	EXIT("unknown custom code at 0x%05" PRIx32 ": 0x%02" PRIx32 "\n", num_dw - dw, r);
 
 	return 0;
+}
+
+// The native translator's stand-in for libSceAgcDriver's WaitUntilSafeForRendering in a CPU tail (Kyty's own dwords,
+// nativePm4.h kWaitSafeOp): [0..1] the display buffer's label, [2..3] the EOP flip order at the wait's place in the
+// GPU's order (all ones: not given, taken when first reached), [4] the token of its FlipMark point.
+KYTY_CP_OP_PARSER(CpOpWaitSafe) {
+	KYTY_PROFILER_FUNCTION();
+
+	const auto body_dw = KYTY_PM4_LEN(cmd_id) - 1u;
+	EXIT_NOT_IMPLEMENTED(body_dw < 5u || body_dw >= dw);
+
+	auto*          body  = const_cast<uint32_t*>(buffer);
+	const uint64_t label = body[0] | (static_cast<uint64_t>(body[1]) << 32u);
+	uint64_t       mark  = body[2] | (static_cast<uint64_t>(body[3]) << 32u);
+	if (mark == UINT64_MAX) {
+		mark    = cp.VideoOutEopFlipOrder();
+		body[2] = static_cast<uint32_t>(mark);
+		body[3] = static_cast<uint32_t>(mark >> 32u);
+	}
+	bool safe = true;
+	(void)cp.WaitSafeForRendering(label, mark, &safe);
+	return body_dw;
 }
 
 KYTY_CP_OP_PARSER(CpOpNumInstances) {
@@ -1571,25 +1557,30 @@ KYTY_CP_OP_PARSER(CpOpSetUconfigReg) {
 	return SetRegisters(cp, g_hw_uc_indirect_func, cmd_id, cmd_offset, buffer + 1, num_dw - dw);
 }
 
-bool CommandProcessor::WaitFlipDone(uint32_t video_out_handle, uint32_t display_buffer_index, uint64_t watermark,
-                                    uint64_t eop_mark) {
-	// Stall only this command processor, as WaitFlipDone(handle, index) does.
-	if (!m_renderer.GetVideoOut().IsSafeForRendering(static_cast<int>(video_out_handle),
-	                                                 static_cast<int>(display_buffer_index), watermark, eop_mark)) {
-		SuspendPm4();
+bool CommandProcessor::WaitSafeForRendering(uint64_t label, uint64_t eop_mark, bool* safe) {
+	int handle = 0;
+	int index  = 0;
+	if (!m_renderer.GetVideoOut().IsBufferLabel(label, &handle, &index)) {
 		return false;
+	}
+	// Stall only this command processor, as the PS5's wait stalls only its queue.
+	*safe = m_renderer.GetVideoOut().IsSafeForRendering(handle, index, m_flip_watermark, eop_mark);
+	if (!*safe) {
+		SuspendPm4();
 	}
 	return true;
 }
 
-uint64_t CommandProcessor::VideoOutEopFlipOrder() const {
-	return m_renderer.GetVideoOut().EopFlipOrder();
+uint64_t CommandProcessor::WaitSafeMark(const uint32_t* packet) {
+	if (m_wait_safe_packet != packet) {
+		m_wait_safe_packet = packet;
+		m_wait_safe_mark   = VideoOutEopFlipOrder();
+	}
+	return m_wait_safe_mark;
 }
 
-bool CommandProcessor::IsVideoOutBufferLabel(uint64_t address) const {
-	int handle = 0;
-	int index  = 0;
-	return m_renderer.GetVideoOut().IsBufferLabel(address, &handle, &index);
+uint64_t CommandProcessor::VideoOutEopFlipOrder() const {
+	return m_renderer.GetVideoOut().EopFlipOrder();
 }
 
 template <typename T>
@@ -1614,17 +1605,18 @@ static uint32_t CpOpWaitRegMemWaitOp(uint32_t control) {
 	}
 }
 
-// libSceAgc's WaitUntilSafeForRendering after its WAIT_REG_MEM_64 (`next` = the first dword after the
-// packet, `dw` dwords left there): the 3-dword end marker (SET_UCONFIG 0x342, 0xcb000020 | index, DCB or
-// ACB header), then the padding NOP with Kyty's Pm4::KYTY_WAIT_FLIP_PAD_MAGIC. The same rule as the native
-// translator's WaitFlipPadFollows.
-static bool CpOpWaitFlipPadFollows(const uint32_t* next, uint32_t dw) {
-	if (dw < 5u || (next[0] & ~4u) != 0xc0017900u || next[1] != 0x342u || (next[2] & ~0x1fu) != 0xcb000020u) {
+// libSceAgcDriver's WaitUntilSafeForRendering after its WAIT_REG_MEM_64 (`next` = the first dword after the packet,
+// `dw` dwords left there): the 3-dword end marker (SET_UCONFIG 0x342, 0xcb000020 | index, DCB or ACB header), then the
+// padding NOP, whose body is left unwritten. The same form as the native translator's WaitFlipGroupDw.
+// In an ACB the end marker may be its NOP stand-in of the same size and body (SafeForms::StandInForTag).
+static bool CpOpWaitUntilSafeFollows(const uint32_t* next, uint32_t dw) {
+	if (dw < 4u || KYTY_PM4_LEN(next[0]) != 3u || !NativeGpu::SafeForms::Tag(next[0], next + 1, 2) ||
+	    (next[2] & ~0x1fu) != 0xcb000020u) {
 		return false;
 	}
 	const uint32_t nop = next[3];
 	return (nop >> 30u) == 3u && ((nop >> 8u) & 0xffu) == Pm4::IT_NOP && KYTY_PM4_R(nop) == Pm4::R_ZERO &&
-	       KYTY_PM4_LEN(nop) >= 2u && KYTY_PM4_LEN(nop) <= dw - 3u && next[4] == Pm4::KYTY_WAIT_FLIP_PAD_MAGIC;
+	       KYTY_PM4_LEN(nop) <= dw - 3u;
 }
 
 template <typename T>
@@ -1647,15 +1639,21 @@ static uint32_t CpOpWaitRegMemSized(CommandProcessor& cp, uint32_t cmd_id, const
 
 	EXIT_NOT_IMPLEMENTED((ctrl & 0x10u) == 0);
 
-	// libSceAgc's WaitUntilSafeForRendering waits for a display buffer's label to be 0; Kyty waits in
-	// its padding NOP that follows (Pm4::KYTY_WAIT_FLIP_PAD_MAGIC) and does not poll the label. Any other
-	// 64-bit wait, on a label too (a title's own sceAgcDcbWaitRegMem), polls as written: the labels are
-	// real (the flip release writes 1, VideoOut 0 when the buffer leaves the screen).
+	// libSceAgcDriver's WaitUntilSafeForRendering (known by its form: EQUAL to 0, then its end marker and padding)
+	// waits for a display buffer's label to be 0. Kyty asks VideoOut whether the buffer is safe at this place in the
+	// GPU's order (the EOP flips released when the processor first reached it) instead of polling the label. Any other
+	// 64-bit wait, on a label too (a title's own sceAgcDcbWaitRegMem), polls as written: the labels are real (the flip
+	// release writes 1, VideoOut 0 when the buffer leaves the screen).
 	if constexpr (sizeof(T) == sizeof(uint64_t)) {
 		EXIT_IF(dw < packet_dw);
-		if (CpOpWaitFlipPadFollows(buffer + payload_dw, dw - packet_dw) &&
-		    cp.IsVideoOutBufferLabel(reinterpret_cast<uint64_t>(addr))) {
-			return payload_dw;
+		if ((ctrl & 0x17u) == 0x13u && ref == 0 && CpOpWaitUntilSafeFollows(buffer + payload_dw, dw - packet_dw)) {
+			bool safe = true;
+			if (cp.WaitSafeForRendering(reinterpret_cast<uint64_t>(addr), cp.WaitSafeMark(buffer), &safe)) {
+				if (safe) {
+					cp.WaitSafePassed();
+				}
+				return payload_dw;
+			}
 		}
 	}
 

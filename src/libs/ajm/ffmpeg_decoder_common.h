@@ -5,6 +5,8 @@
 #include "libs/ajm/decoder.h"
 
 #include <cstdint>
+#include <mutex>
+#include <vector>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -25,6 +27,62 @@ inline AVSampleFormat AjmSampleEncodingToAvFormat(AjmSampleEncoding encoding) {
 	}
 	return AV_SAMPLE_FMT_S16;
 }
+
+// Opened decoders whose instances are gone or were initialized again. Opening one builds its transform tables, which
+// takes longer than decoding a short sound, and a title makes an instance for each sound it plays. A decoder comes
+// back flushed: it holds nothing of the stream it decoded before.
+class AjmCodecPool {
+public:
+	static constexpr size_t MAX_IDLE = 64;
+
+	// An idle decoder put back under `key`, or nullptr. The key names the codec and all it was opened with.
+	static AVCodecContext* Take(uint32_t key) {
+		Idle&            idle = Get();
+		std::scoped_lock lock(idle.mutex);
+		for (size_t i = idle.entries.size(); i-- > 0;) {
+			if (idle.entries[i].key == key) {
+				auto* context = idle.entries[i].context;
+				idle.entries.erase(idle.entries.begin() + static_cast<std::ptrdiff_t>(i));
+				return context;
+			}
+		}
+		return nullptr;
+	}
+
+	// Clears *context. The decoder idle for longest goes when there are too many.
+	static void Put(uint32_t key, AVCodecContext** context) {
+		if (*context == nullptr) {
+			return;
+		}
+		avcodec_flush_buffers(*context);
+		AVCodecContext* oldest = nullptr;
+		{
+			Idle&            idle = Get();
+			std::scoped_lock lock(idle.mutex);
+			if (idle.entries.size() >= MAX_IDLE) {
+				oldest = idle.entries.front().context;
+				idle.entries.erase(idle.entries.begin());
+			}
+			idle.entries.push_back({key, *context});
+		}
+		*context = nullptr;
+		avcodec_free_context(&oldest);
+	}
+
+private:
+	struct Entry {
+		uint32_t        key     = 0;
+		AVCodecContext* context = nullptr;
+	};
+	struct Idle {
+		std::mutex         mutex;
+		std::vector<Entry> entries;
+	};
+	static Idle& Get() {
+		static Idle* idle = new Idle; // (instances may go after the statics at exit)
+		return *idle;
+	}
+};
 
 // Converts decoded frames to the instance's PCM encoding. A decoder keeps one converter: a conversion
 // that changes neither rate nor layout carries no state from frame to frame, so the converter and its

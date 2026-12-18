@@ -2,6 +2,7 @@
 // with DRM ioctls replaced at link time. No render node, GPU submission or
 // kernel settings are used.
 #include "graphics/native_gpu/gemBacking.h"
+#include "graphics/native_gpu/nativeKfd.h"
 
 #include <chrono>
 #include <cstdarg>
@@ -9,11 +10,19 @@
 
 using namespace std::chrono_literals;
 using Libs::Graphics::NativeGpu::GemBacking;
+using Libs::Graphics::NativeGpu::KfdEopEvent;
+using Libs::Graphics::NativeGpu::KfdEopLog;
 
 static std::promise<void> fence_entered, release_fence;
 static auto fence_release = release_fence.get_future();
 static std::atomic<bool> block_fence{false};
 static std::atomic<unsigned> fence_calls{0};
+static std::atomic<uint64_t> last_kfd_alloc_va{0};
+static std::atomic<uint64_t> last_kfd_alloc_size{0};
+static std::atomic<uint64_t> last_kfd_create_page_offset{0};
+static std::atomic<unsigned> kfd_free_calls{0};
+static std::atomic<unsigned> kfd_destroy_calls{0};
+static std::atomic<bool> fail_kfd_create_event{false};
 
 extern "C" int __wrap_ioctl(int, unsigned long request, ...) {
   va_list args;
@@ -29,6 +38,26 @@ extern "C" int __wrap_ioctl(int, unsigned long request, ...) {
   } else if (request == DRM_IOCTL_AMDGPU_GEM_USERPTR) {
     static uint32_t handle = 100;
     static_cast<drm_amdgpu_gem_userptr *>(argument)->handle = handle++;
+  } else if (request == AMDKFD_IOC_ALLOC_MEMORY_OF_GPU) {
+    auto *a = static_cast<kfd_ioctl_alloc_memory_of_gpu_args *>(argument);
+    last_kfd_alloc_va = a->va_addr;
+    last_kfd_alloc_size = a->size;
+    a->handle = (static_cast<uint64_t>(a->gpu_id) << 32u) | 7ull;
+    a->mmap_offset = 0;
+  } else if (request == AMDKFD_IOC_FREE_MEMORY_OF_GPU) {
+    ++kfd_free_calls;
+  } else if (request == AMDKFD_IOC_CREATE_EVENT) {
+    auto *a = static_cast<kfd_ioctl_create_event_args *>(argument);
+    last_kfd_create_page_offset = a->event_page_offset;
+    if (fail_kfd_create_event.load()) {
+      errno = ENOMEM;
+      return -1;
+    }
+    a->event_id = 3;
+    a->event_slot_index = 3;
+    a->event_page_offset = 0x8000000000000000ull;
+  } else if (request == AMDKFD_IOC_DESTROY_EVENT) {
+    ++kfd_destroy_calls;
   }
   return 0;
 }
@@ -52,6 +81,9 @@ struct GemBackingMappingTest {
     g->m_blocks[0].size = g->m_size;
     g->m_va_syncobj = 1; // all DRM calls are intercepted by __wrap_ioctl
     return g;
+  }
+  static void SetNet(GemBacking &g, uint64_t start, uint64_t size) {
+    g.m_net[0] = {start, size};
   }
 };
 } // namespace Libs::Graphics::NativeGpu
@@ -115,7 +147,91 @@ int main() {
         "external protection replacement");
   Check(gem->IsGpuMapped(base + 0x2000) && !gem->IsGpuWritable(base + 0x2000),
         "external read-only protection");
+  // KfdEopEvent Linux 7.3+ user-allocated 32 KiB signal page ABI (mock KFD + memfd).
+  {
+    const int fake_drm = ::memfd_create("kfd-signal-test", MFD_CLOEXEC);
+    Check(fake_drm >= 0 && ::ftruncate(fake_drm, 4096 * 8) == 0, "fake drm memfd");
+    constexpr uint32_t kGpuId = 12792;
+    constexpr uint64_t kVa = 0x6e0200000000ull;
+    kfd_free_calls = 0;
+    kfd_destroy_calls = 0;
+    fail_kfd_create_event = false;
+    {
+      KfdEopEvent ev;
+      const uint32_t id = ev.Stock(99, kGpuId, fake_drm, kVa);
+      Check(id == 3, "KfdEopEvent::Stock returns created event id");
+      Check(last_kfd_alloc_va.load() == kVa && last_kfd_alloc_size.load() == 4096 * 8,
+            "KfdEopEvent allocates 32 KiB at signal_va");
+      Check(last_kfd_create_page_offset.load() == ((static_cast<uint64_t>(kGpuId) << 32u) | 7ull),
+            "KfdEopEvent passes BO handle in event_page_offset");
+      Check(ev.SignalPage() != nullptr && ev.SignalPage()[3] == 1,
+            "KfdEopEvent mmaps signal page via drm_fd and arms slot");
+      KfdEopLog log;
+      Check(log.Open(99, ev.SignalPage()), "KfdEopLog reuses shared signal page");
+    }
+    Check(kfd_destroy_calls.load() == 1, "KfdEopEvent destroys event on teardown");
+    Check(kfd_free_calls.load() == 0, "KfdEopEvent does not free bound signal page BO");
+
+    // Failed CREATE_EVENT must free the unused KFD signal BO.
+    kfd_free_calls = 0;
+    fail_kfd_create_event = true;
+    {
+      KfdEopEvent ev;
+      Check(ev.Stock(99, kGpuId, fake_drm, kVa) == 0, "failed CREATE_EVENT returns 0");
+    }
+    Check(kfd_free_calls.load() == 1, "unused signal BO freed on CREATE_EVENT failure");
+    fail_kfd_create_event = false;
+    ::close(fake_drm);
+  }
+
   gem.reset();
+
+  // In a DeferVaSync scope the binds do not wait, under the lock or after it;
+  // who takes the point waits once, and only then are the old translations
+  // marked stale, before anybody sees the point as landed.
+  {
+    auto g = Libs::Graphics::NativeGpu::GemBackingMappingTest::Make();
+    Libs::Graphics::NativeGpu::GemBackingMappingTest::SetNet(
+        *g, base, 0x8000);
+    auto map = [&](uint64_t at) {
+      return g->MapView(base + at, 0x2000, at, PROT_READ | PROT_WRITE) &&
+             g->BindView(base + at, 0x2000, at);
+    };
+    fence_calls = 0;
+    const auto changes = g->VaChanges();
+    uint64_t point = 0;
+    {
+      GemBacking::DeferVaSync defer(g.get());
+      Check(map(0) && map(0x4000), "binds in a deferred scope");
+      {
+        GemBacking::DeferVaSync nested(g.get());
+        Check(map(0x2000) && nested.Take() == 0, "a nested scope keeps it");
+      }
+      point = defer.Take();
+    }
+    Check(point != 0 && fence_calls == 0, "no fence wait in the scope");
+    Check(g->IsGpuWritable(base + 0x4000), "published as bound");
+    Check(g->VaChanges() == changes && !g->VaLanded(point),
+          "not stale and not landed before the wait");
+    Check(g->WaitVaUpdates(50, point - 1) && fence_calls == 1 &&
+              !g->VaLanded(point),
+          "a wait for an earlier point");
+    const auto early = g->VaChanges();
+    Check(g->WaitVaUpdates(50, point) && fence_calls == 2 &&
+              g->VaLanded(point) && g->VaChanges() > early,
+          "one wait lands them all and marks the translations stale");
+    Check(g->WaitVaUpdates(50, point) && fence_calls == 2,
+          "a landed point needs no ioctl");
+    {
+      GemBacking::DeferVaSync defer(g.get());
+      Check(g->UnbindView(base, 0x2000) && map(0), "bind again");
+    }
+    Check(fence_calls == 3, "a scope left without Take waits once");
+    const auto before = g->VaChanges();
+    Check(g->UnbindView(base, 0x2000) && map(0) && fence_calls == 4 &&
+              g->VaChanges() > before,
+          "outside a scope each bind waits");
+  }
   ::munmap(reservation, 0x8000);
-  std::puts("NativeGpuMappingSyncTests: passed (mock DRM; no GPU used)");
+  std::puts("NativeGpuMappingSyncTests: passed (mock DRM/KFD; no GPU used)");
 }

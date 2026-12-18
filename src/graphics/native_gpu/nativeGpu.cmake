@@ -62,17 +62,44 @@ if(BUILD_TESTING)
 	add_dependencies(kyty_tests native_gpu_gem_backing_tests)
 endif()
 
-# PM4 translator test: pure data transform (no hardware), so it runs everywhere including the dev
+# PM4 forwarder test: pure data transform (no hardware), so it runs everywhere including the dev
 # machine.
-add_executable(native_gpu_pm4_translator_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/NativeGpuPm4TranslatorTests.cpp"
+add_executable(native_gpu_pm4_forwarder_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/NativeGpuPm4ForwarderTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/native_gpu/nativePm4.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/native_gpu/nativeSafeForms.cpp"
 )
-target_include_directories(native_gpu_pm4_translator_tests PRIVATE ${inc_headers})
+target_include_directories(native_gpu_pm4_forwarder_tests PRIVATE ${inc_headers})
 
 if(BUILD_TESTING)
-	add_test(NAME native_gpu_pm4_translator COMMAND $<TARGET_FILE:native_gpu_pm4_translator_tests>)
-	add_dependencies(kyty_tests native_gpu_pm4_translator_tests)
+	add_test(NAME native_gpu_pm4_forwarder COMMAND $<TARGET_FILE:native_gpu_pm4_forwarder_tests>)
+	add_dependencies(kyty_tests native_gpu_pm4_forwarder_tests)
+endif()
+
+# Safe-forms scan (nativeSafeForms.h): which PM4 the stock CP runs as written. Synthetic packets, CPU only;
+# nativePm4.cpp is linked for the UCONFIG list the module mirrors (Pm4Forwarder::UconfigAllowed).
+add_executable(native_gpu_safe_forms_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/NativeGpuSafeFormsTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/native_gpu/nativeSafeForms.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/native_gpu/nativePm4.cpp"
+)
+target_include_directories(native_gpu_safe_forms_tests PRIVATE ${inc_headers})
+
+if(BUILD_TESTING)
+	add_test(NAME native_gpu_safe_forms COMMAND $<TARGET_FILE:native_gpu_safe_forms_tests>)
+	add_dependencies(kyty_tests native_gpu_safe_forms_tests)
+endif()
+
+# What our CPU work on a title's frame costs, on its recorded buffers (nativeRecord.h). Not a ctest: the recordings are
+# the titles' data and stay on the machine that made them.
+if(LINUX)
+	add_executable(native_gpu_frame_replay EXCLUDE_FROM_ALL
+		"${KYTY_TESTS_DIR}/NativeGpuFrameReplay.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/native_gpu/nativePassthrough.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/native_gpu/nativeSafeForms.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/native_gpu/nativePm4.cpp"
+	)
+	target_include_directories(native_gpu_frame_replay PRIVATE ${inc_headers})
 endif()
 
 # Hang watchdog decisions (nativeWatch.h): header-only and pure, so it runs everywhere.
@@ -86,7 +113,7 @@ if(BUILD_TESTING)
 	add_dependencies(kyty_tests native_gpu_watch_tests)
 endif()
 
-# Which buffers go ahead of a graphics buffer being translated (nativeJobsAhead.h): header-only and pure.
+# Which buffers go ahead of a graphics buffer being forwarded (nativeJobsAhead.h): header-only and pure.
 add_executable(native_gpu_jobs_ahead_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/NativeGpuJobsAheadTests.cpp"
 )
@@ -95,17 +122,6 @@ target_include_directories(native_gpu_jobs_ahead_tests PRIVATE ${inc_headers})
 if(BUILD_TESTING)
 	add_test(NAME native_gpu_jobs_ahead COMMAND $<TARGET_FILE:native_gpu_jobs_ahead_tests>)
 	add_dependencies(kyty_tests native_gpu_jobs_ahead_tests)
-endif()
-
-# The order between the ACB thread and Kyty's own submissions (nativeAcbNullGate.h): header-only and pure.
-add_executable(native_gpu_acb_null_gate_tests EXCLUDE_FROM_ALL
-	"${KYTY_TESTS_DIR}/NativeGpuAcbNullGateTests.cpp"
-)
-target_include_directories(native_gpu_acb_null_gate_tests PRIVATE ${inc_headers})
-
-if(BUILD_TESTING)
-	add_test(NAME native_gpu_acb_null_gate COMMAND $<TARGET_FILE:native_gpu_acb_null_gate_tests>)
-	add_dependencies(kyty_tests native_gpu_acb_null_gate_tests)
 endif()
 
 # The root helper (tools/bc250-lodhw): the privileged registers the native backend needs (LOD

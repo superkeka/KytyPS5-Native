@@ -348,10 +348,12 @@
  #endif /* KFD_DEVICE_QUEUE_MANAGER_H_ */
 --- a/drivers/gpu/drm/amd/amdkfd/kfd_events.c
 +++ b/drivers/gpu/drm/amd/amdkfd/kfd_events.c
-@@ -750,7 +750,80 @@
+@@ -750,7 +750,92 @@
  		spin_unlock(&ev->lock);
  	}
  }
++
++#include <linux/version.h>
 +
 +/* BC-250: the EOP log. The PS5 kernel hands a title each end-of-pipe interrupt of its queues with
 + * the context id the RELEASE_MEM carried, and the title's event queue gets that id. A process that
@@ -368,6 +370,16 @@
 +#define BC250_EOP_LOG_FIRST	3072
 +#define BC250_EOP_LOG_SIZE	1024
 +
++/* The signal page's slots: through struct kfd_signal_page before 7.3, the page itself since. */
++static uint64_t *bc250_signal_slots(struct kfd_process *p)
++{
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
++	return p->signal_page;
++#else
++	return page_slots(p->signal_page);
++#endif
++}
++
 +int kfd_bc250_eop_log_register(struct kfd_process *p, uint32_t event_id)
 +{
 +	struct kfd_event *ev;
@@ -382,7 +394,7 @@
 +		ret = -EINVAL;
 +		goto out;
 +	}
-+	slots = page_slots(p->signal_page);
++	slots = bc250_signal_slots(p);
 +	WRITE_ONCE(slots[BC250_EOP_LOG_HEAD], 0);
 +	WRITE_ONCE(slots[BC250_EOP_LOG_TAIL], 0);
 +	WRITE_ONCE(slots[BC250_EOP_LOG_DROPPED], 0);
@@ -407,7 +419,7 @@
 +		kfd_unref_process(p);
 +		return false;
 +	}
-+	slots = page_slots(p->signal_page);
++	slots = bc250_signal_slots(p);
 +	head = READ_ONCE(slots[BC250_EOP_LOG_HEAD]);
 +	tail = READ_ONCE(slots[BC250_EOP_LOG_TAIL]);
 +	if (head - tail < BC250_EOP_LOG_SIZE) {

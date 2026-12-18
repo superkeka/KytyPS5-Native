@@ -1,3 +1,4 @@
+#include <cstdarg>
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -264,6 +265,8 @@ struct SaveDataBackup {
 };
 
 static constexpr uint32_t SAVE_DATA_UMOUNT_MODE_BACKUP_ASYNC = (1u << 16u);
+static constexpr uint32_t SAVE_DATA_UMOUNT_MODE_COMMIT       = 1u;
+static constexpr uint32_t SAVE_DATA_UMOUNT_MODE_CANCEL       = 1u << 1u;
 static constexpr uint32_t SAVE_DATA_COMMIT_MODE_BACKUP_ASYNC = 1u;
 
 static constexpr uint32_t SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP_END = 1u;
@@ -283,8 +286,9 @@ struct SaveDataMemory {
 };
 
 // A writable mount bound to a transaction resource works on a private copy of the save.
-// Commit publishes the copy of every prepared mount; unmounting discards whatever was not
-// committed, including a save directory that only the transaction created.
+// Commit (or sceSaveDataUmount2 with UMOUNT_MODE_COMMIT) publishes the copy of every prepared
+// mount; sceSaveDataCancel starts the copy over from the save; unmounting discards whatever was
+// not committed, including a save directory that only the transaction created.
 struct SaveDataTransactionMount {
 	int32_t               resource = -1;
 	std::filesystem::path directory;
@@ -545,6 +549,22 @@ static bool dir_name_match(const char* str, const char* pattern) {
 	return *str == '\0' && *pattern == '\0';
 }
 
+// KYTY_LOG_SAVEDATA=1: every mount, prepare, commit, cancel and unmount on stderr (the game's log), for save problems.
+[[gnu::format(printf, 1, 2)]] static void sd_trace(const char* format, ...) {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_LOG_SAVEDATA");
+		return v != nullptr && v[0] == '1';
+	}();
+	if (!on) {
+		return;
+	}
+	va_list args;
+	va_start(args, format);
+	std::fprintf(stderr, "[savedata] ");
+	std::vfprintf(stderr, format, args);
+	va_end(args);
+}
+
 static int mount_save_data(int slot, const std::filesystem::path& directory,
                            uint32_t status, SaveDataMountResult* result) {
 	const std::string mount_point = SaveDataMountSlots::MountPoint(static_cast<size_t>(slot));
@@ -627,6 +647,8 @@ static int copy_directory(const std::filesystem::path& from, const std::filesyst
 	return OK;
 }
 
+static int commit_slots(const std::vector<size_t>& slots);
+
 static int commit_transaction(int32_t resource) {
 	std::vector<size_t> slots;
 	for (size_t slot = 0; slot < g_transaction_mounts.size(); slot++) {
@@ -635,6 +657,18 @@ static int commit_transaction(int32_t resource) {
 			slots.push_back(slot);
 		}
 	}
+	size_t bound = 0;
+	for (const auto& mount: g_transaction_mounts) {
+		bound += mount.has_value() && mount->resource == resource ? 1 : 0;
+	}
+	const int status = commit_slots(slots);
+	sd_trace("commit resource %d: %zu prepared of %zu mounts on it published, status 0x%x\n", resource, slots.size(), bound,
+	         static_cast<uint32_t>(status));
+	return status;
+}
+
+// Publishes the private copies of `slots` (all of them or none: each is copied first).
+static int commit_slots(const std::vector<size_t>& slots) {
 
 	// Copy every participant before touching any save so a failure leaves all of them as
 	// they were.
@@ -710,6 +744,7 @@ int KYTY_SYSV_ABI SaveDataCreateTransactionResource(uint32_t size) {
 	Common::LockGuard lock(g_mount_mutex);
 	const int32_t     resource = g_next_transaction_resource++;
 	g_transaction_resources.insert(resource);
+	sd_trace("transaction resource %d created\n", resource);
 	return resource;
 }
 
@@ -871,6 +906,7 @@ int KYTY_SYSV_ABI SaveDataMount3(const SaveDataMount3* mount, SaveDataMountResul
 	const bool create  = ((mount->mount_mode & 4u) != 0);
 	const bool create2 = ((mount->mount_mode & 32u) != 0);
 	const bool open    = (!create && !create2 && ((mount->mount_mode & 3u) != 0));
+	sd_trace("mount %s mode 0x%x resource %d\n", dir_name.c_str(), mount->mount_mode, mount->resource);
 
 	const int slot = find_available(mount_dir);
 	if (slot == SaveDataMountSlots::BUSY) {
@@ -902,16 +938,23 @@ int KYTY_SYSV_ABI SaveDataMount3(const SaveDataMount3* mount, SaveDataMountResul
 
 	// Read-only mounts never write, so only writable ones need the private copy.
 	const bool writable    = create || create2 || (mount->mount_mode & 2u) != 0;
-	const bool transaction = writable && g_transaction_resources.contains(mount->resource) &&
+	bool       transaction = writable && g_transaction_resources.contains(mount->resource) &&
 	                         !is_memory_dir_name(dir_name);
 	auto       target      = mount_dir;
 	if (transaction) {
 		target = transaction_stage(mount_dir, mount->resource);
 		std::error_code error;
 		std::filesystem::remove_all(target, error);
-		if (exists && copy_directory(mount_dir, target) != OK) {
+		error.clear();
+		const bool staged = exists ? copy_directory(mount_dir, target) == OK
+		                           : (std::filesystem::create_directories(target, error), !error);
+		if (!staged) {
+			// No private copy: the save is written in place, outside the transaction, never refused.
 			remove_transaction_stage(target);
-			return SAVE_DATA_ERROR_INTERNAL;
+			std::fprintf(stderr, "SaveData: no private copy of %s; it is written in place, outside the transaction\n",
+			             mount_dir.string().c_str());
+			transaction = false;
+			target      = mount_dir;
 		}
 	}
 	const auto discard = [&] {
@@ -951,7 +994,10 @@ int KYTY_SYSV_ABI SaveDataMount3(const SaveDataMount3* mount, SaveDataMountResul
 		    SaveDataTransactionMount {.resource = mount->resource, .directory = mount_dir};
 	}
 	*mount_result = {};
-	return mount_save_data(slot, target, creating ? 1u : 0u, mount_result);
+	const int mounted = mount_save_data(slot, target, creating ? 1u : 0u, mount_result);
+	sd_trace("  -> %s: %s%s, slot %d, %s\n", mounted == OK ? "ok" : "FAILED", creating ? "created, " : "",
+	         transaction ? "private copy" : "in place", slot, mount_result->mount_point.data);
+	return mounted;
 }
 
 int KYTY_SYSV_ABI SaveDataSetupSaveDataMemory2(const SaveDataMemorySetup2* setup_param,
@@ -1177,9 +1223,18 @@ int KYTY_SYSV_ABI SaveDataUmount2(uint32_t mode, const SaveDataMountPoint* mount
 		queue_save_data_event(SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP_END, 0, nullptr, nullptr);
 	}
 	const auto directory = g_mount_slots.Directory(static_cast<size_t>(slot));
+	auto&      transaction = g_transaction_mounts[static_cast<size_t>(slot)];
+	// UMOUNT_MODE_COMMIT publishes this mount's prepared update, as sceSaveDataCommit would (a failed
+	// commit keeps the save as it was and still unmounts).
+	sd_trace("umount %s mode 0x%x: %s\n", point.c_str(), mode,
+	         !transaction.has_value() ? "in place" : transaction->prepared ? "private copy, prepared" : "private copy, not prepared");
+	if (transaction.has_value() && (mode & SAVE_DATA_UMOUNT_MODE_COMMIT) != 0 && (mode & SAVE_DATA_UMOUNT_MODE_CANCEL) == 0 &&
+	    transaction->prepared && g_transaction_resources.contains(transaction->resource)) {
+		const int committed = commit_slots({static_cast<size_t>(slot)});
+		sd_trace("  -> committed on unmount, status 0x%x\n", static_cast<uint32_t>(committed));
+	}
 	LibKernel::FileSystem::Umount(point);
 	g_mount_slots.Release(static_cast<size_t>(slot));
-	auto& transaction = g_transaction_mounts[static_cast<size_t>(slot)];
 	if (transaction.has_value()) {
 		remove_transaction_stage(directory);
 		transaction.reset();
@@ -1209,13 +1264,17 @@ int KYTY_SYSV_ABI SaveDataPrepare(const SaveDataMountPoint*   mount_point,
 	auto& transaction = g_transaction_mounts[static_cast<size_t>(slot)];
 	if (!transaction.has_value()) {
 		// Without a transaction every write already lands in the save.
+		sd_trace("prepare %s resource %d: no transaction on this mount\n", mount_point->data, param->resource);
 		return OK;
 	}
 	if (transaction->resource != param->resource ||
 	    !g_transaction_resources.contains(param->resource)) {
+		sd_trace("prepare %s resource %d: REFUSED (mount's resource %d)\n", mount_point->data, param->resource,
+		         transaction->resource);
 		return SAVE_DATA_ERROR_PARAMETER;
 	}
 	transaction->prepared = true;
+	sd_trace("prepare %s resource %d\n", mount_point->data, param->resource);
 
 	return OK;
 }
@@ -1233,6 +1292,7 @@ int KYTY_SYSV_ABI SaveDataCommit(const SaveDataCommitParam* param) {
 
 	Common::LockGuard lock(g_mount_mutex);
 	if (!g_transaction_resources.contains(param->resource)) {
+		sd_trace("commit resource %d: REFUSED (unknown resource)\n", param->resource);
 		return SAVE_DATA_ERROR_PARAMETER;
 	}
 	const int status = commit_transaction(param->resource);
@@ -1244,6 +1304,40 @@ int KYTY_SYSV_ABI SaveDataCommit(const SaveDataCommitParam* param) {
 		queue_save_data_event(SAVE_DATA_EVENT_TYPE_COMMIT_BACKUP_END, 0, nullptr, nullptr);
 	}
 
+	return OK;
+}
+
+// Drops the updates of every mount bound to `resource`: each private copy starts over from the save.
+int KYTY_SYSV_ABI SaveDataCancel(int32_t resource) {
+	PRINT_NAME();
+
+	LOGF("\t resource = %" PRId32 "\n", resource);
+	sd_trace("cancel resource %d\n", resource);
+
+	Common::LockGuard lock(g_mount_mutex);
+	for (size_t slot = 0; slot < g_transaction_mounts.size(); slot++) {
+		auto& mount = g_transaction_mounts[slot];
+		if (!mount.has_value() || mount->resource != resource) {
+			continue;
+		}
+		const auto      stage = g_mount_slots.Directory(slot);
+		std::error_code error;
+		if (!std::filesystem::exists(mount->directory, error)) {
+			// A save only this transaction made: it stays made (sce_sys), its files go.
+			for (const auto& entry: std::filesystem::directory_iterator(stage, error)) {
+				if (entry.path().filename() != "sce_sys") {
+					std::error_code ignored;
+					std::filesystem::remove_all(entry.path(), ignored);
+				}
+			}
+		} else {
+			std::filesystem::remove_all(stage, error);
+			if (copy_directory(mount->directory, stage) != OK) {
+				std::filesystem::create_directories(stage, error); // (the mount stays usable; a commit would publish it empty)
+			}
+		}
+		mount->prepared = false;
+	}
 	return OK;
 }
 
@@ -1620,6 +1714,7 @@ LIB_DEFINE(InitSaveDataNative_1) {
 	LIB_FUNC("lJUQuaKqoKY", ::Libs::SaveData::SaveDataDeleteTransactionResource);
 	LIB_FUNC("sDCBrmc61XU", ::Libs::SaveData::SaveDataPrepare);
 	LIB_FUNC("ie7qhZ4X0Cc", ::Libs::SaveData::SaveDataCommit);
+	LIB_FUNC("e6y3WMBYbiM", ::Libs::SaveData::SaveDataCancel);
 	LIB_FUNC("oQySEUfgXRA", ::Libs::LibKernel::OnHostStack<&::Libs::SaveData::SaveDataSetupSaveDataMemory2>::Call);
 	LIB_FUNC("QwOO7vegnV8", ::Libs::SaveData::SaveDataGetSaveDataMemory2);
 	LIB_FUNC("cduy9v4YmT4", ::Libs::SaveData::SaveDataSetSaveDataMemory2);
@@ -1651,6 +1746,7 @@ LIB_DEFINE(InitSaveData_1) {
 	LIB_FUNC("lJUQuaKqoKY", SaveData::SaveDataDeleteTransactionResource);
 	LIB_FUNC("sDCBrmc61XU", SaveData::SaveDataPrepare);
 	LIB_FUNC("ie7qhZ4X0Cc", SaveData::SaveDataCommit);
+	LIB_FUNC("e6y3WMBYbiM", SaveData::SaveDataCancel);
 	LIB_FUNC("oQySEUfgXRA", ::Libs::LibKernel::OnHostStack<&SaveData::SaveDataSetupSaveDataMemory2>::Call);
 	LIB_FUNC("QwOO7vegnV8", SaveData::SaveDataGetSaveDataMemory2);
 	LIB_FUNC("cduy9v4YmT4", SaveData::SaveDataSetSaveDataMemory2);

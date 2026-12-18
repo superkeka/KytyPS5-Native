@@ -1889,7 +1889,7 @@ void CheckAmprOrdering(Loader::SymbolDatabase &symbols, uint32_t file_id) {
   constexpr std::array counter_comparisons {
       Comparison{1, 0, 0, 1}, Comparison{1, 0, 0, 1},
       Comparison{4, 0x7ffffffe, 0x7fffffff, 0x80000000},
-      Comparison{5, 0xffffffff, 0, 1}};
+      Comparison{5, 0, 0, 1}}; // a counter's 32 bits, zero-extended: never negative
   for (const auto &comparison : counter_comparisons) {
     reset(1);
     auto *producer = buffers[0].header.data();

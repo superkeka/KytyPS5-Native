@@ -1,4 +1,4 @@
-// The display copy (Pm4Translator::SetDisplayCopies): each thread copies one texel of a 2D image to the same place in
+// The display copy (Pm4Forwarder::SetDisplayCopies): each thread copies one texel of a 2D image to the same place in
 // another. Both are reached through texture descriptors, so the texture unit decodes what the source holds (DCC) and
 // the destination gets plain texels. gfx1013, wave64, 8 x 8 threads a group.
 //

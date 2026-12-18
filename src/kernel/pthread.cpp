@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -1326,7 +1327,8 @@ static int GuestLayoutMode() {
 static GuestRtState g_guest_rt;
 
 // Kyty's threads named in KYTY_GUEST_CPU_THREADS (Common::Thread::GuestCpuThreadNames: the audio devices by default)
-// run on the guest CPUs instead: on the console that work is done by its own hardware, not on the CPUs it keeps.
+// run on the guest CPUs instead (GuestRtDeviceMask): on the console that work is done by its own hardware, not on the
+// CPUs it keeps.
 static bool OnGuestCpus(uint64_t tid) {
 	static const std::vector<std::string> names = [] {
 		std::vector<std::string> v;
@@ -1361,20 +1363,40 @@ static bool OnGuestCpus(uint64_t tid) {
 	return std::find(names.begin(), names.end(), comm) != names.end();
 }
 
+// The guest CPUs left to the audio devices: all but those the title gives a single thread of its own. On the console
+// that work runs in its audio hardware, so such a thread has its CPU to itself (a title's main thread on CPU 12 for one);
+// here a device's real-time wakeups would take the time it cannot get on any other CPU. A device that runs real time
+// stays on the CPU it last ran on as long as only normal threads run there, so it is kept off rather than balanced off.
+// When that leaves fewer than 4 CPUs (a title pinning a worker to each), the devices keep all the guest CPUs.
+static uint64_t GuestRtDeviceMask() {
+	uint64_t owned = 0;
+	if (g_guest_rt.title_masks) {
+		for (auto* thread: g_guest_rt.threads) {
+			const uint64_t mask = thread->attr->affinity & g_guest_rt.guest_mask;
+			if (std::popcount(mask) == 1) {
+				owned |= mask;
+			}
+		}
+	}
+	const uint64_t devices = g_guest_rt.guest_mask & ~owned;
+	return std::popcount(devices) >= 4 ? devices : g_guest_rt.guest_mask;
+}
+
 static void GuestRtKeepHostThreadsOff() {
 	sched_setaffinity(0, sizeof(g_guest_rt.host_cpus), &g_guest_rt.host_cpus);
 	pthread_setname_np(pthread_self(), "kyty-rt-host");
-	cpu_set_t guest_cpus;
-	CPU_ZERO(&guest_cpus);
-	for (int cpu = 0; cpu < 64; cpu++) {
-		if ((g_guest_rt.guest_mask >> cpu) & 1u) {
-			CPU_SET(cpu, &guest_cpus);
-		}
-	}
 	for (;;) {
 		{
 			// Held over the scan: a thread is either seen as a guest's here or sets its own mask after it.
 			std::lock_guard lock(g_guest_rt.m);
+			const uint64_t device_mask = GuestRtDeviceMask();
+			cpu_set_t      guest_cpus;
+			CPU_ZERO(&guest_cpus);
+			for (int cpu = 0; cpu < 64; cpu++) {
+				if ((device_mask >> cpu) & 1u) {
+					CPU_SET(cpu, &guest_cpus);
+				}
+			}
 			if (DIR* dir = opendir("/proc/self/task"); dir != nullptr) {
 				while (const auto* entry = readdir(dir)) {
 					const auto tid = static_cast<uint64_t>(std::strtoull(entry->d_name, nullptr, 10));
@@ -1558,9 +1580,9 @@ static void GuestRtEndBoost(Pthread /*thread*/) {}
 #endif
 
 // The title's CPU masks, applied as the PS5 kernel applies them, with KYTY_THREAD_AFFINITY=1 (off by default: without the
-// PS5's strict priorities the masks alone cost Demon's Souls 19 -> 26.5 ms a frame on 3.11, its HighGraphics thread,
+// PS5's strict priorities the masks alone took one title from 19 to 26.5 ms a frame, its HighGraphics thread,
 // priority 699, then sharing CPUs 9 and 11 with job workers of priority 700 that spin, where the PS5 runs it first). The BC-250 with its CPU unlocked has the PS5's 16 logical CPUs in the same SMT pairs, so
-// guest CPU n is host CPU n: a title's job workers, pinned one per CPU (Demon's Souls: "BPE JobWorkerThread CPU0..12",
+// guest CPU n is host CPU n: a title's job workers, pinned one per CPU ("BPE JobWorkerThread CPU0..12",
 // masks 1 << n), each keep a CPU of their own, and a worker that spins does not take the time of the one that records
 // and submits the frame, which on 3.11 got about half a CPU and doubled the submission's wall time. CPUs 13-15, which
 // the PS5 keeps for the system, stay for Kyty's own threads. Bits past the host's CPUs are left out; a mask with none

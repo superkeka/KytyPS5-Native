@@ -792,6 +792,7 @@ static int AjmWorkerCountLocked(AjmQueue& queue) {
 static void AjmSubmit(std::vector<AjmChain>& chains) {
 	auto& queue    = AjmGetQueue();
 	bool  run_here = false;
+	int   wakes    = 0;
 	{
 		std::scoped_lock lock(queue.mutex);
 		for (auto& chain: chains) {
@@ -803,6 +804,7 @@ static void AjmSubmit(std::vector<AjmChain>& chains) {
 			for (; queue.workers_started < workers; queue.workers_started++) {
 				std::thread(AjmWorkerMain).detach();
 			}
+			wakes = static_cast<int>(std::min<size_t>(chains.size(), static_cast<size_t>(workers)));
 			for (auto& chain: chains) {
 				queue.chains.push_back(std::move(chain));
 			}
@@ -813,7 +815,11 @@ static void AjmSubmit(std::vector<AjmChain>& chains) {
 			AjmRunChain(chain);
 		}
 	} else {
-		queue.cv.notify_all();
+		// One worker a chain: the others would take a CPU from the title only to find the queue empty. A busy worker
+		// looks at the queue again before it sleeps.
+		for (int i = 0; i < wakes; i++) {
+			queue.cv.notify_one();
+		}
 	}
 }
 

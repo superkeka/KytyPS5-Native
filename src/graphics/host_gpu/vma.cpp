@@ -45,7 +45,7 @@ bool GraphicContext::CreateAllocator() {
 	}
 	// Native primary mode: the GPU draws through the native backend, and this device only presents.
 	// VMA's 256 MiB blocks then mostly hold nothing, and every byte of them is RAM the guest's memory
-	// does not get (ASTRO BOT needs nearly all of it): 32 MiB blocks.
+	// does not get (a large title needs nearly all of it): 32 MiB blocks.
 	if (const char* v = std::getenv("KYTY_NATIVE_GPU_PRIMARY"); v != nullptr && v[0] != '\0' && v[0] != '0') {
 		info.preferredLargeHeapBlockSize = 32ull << 20u;
 	}
