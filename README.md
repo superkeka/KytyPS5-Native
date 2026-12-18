@@ -1,11 +1,11 @@
 # KytyPS5-Native
 
-PS5 games natively on the PS5 chip under Linux.
+PS5 games natively on the PS5/BC-250 chip under Linux.
 
 A fork of [KytyPS5](https://github.com/KytyPS5/KytyPS5) that runs PS5 games GPU work natively on the
-AMD BC-250. The BC-250 has the PS5's APU ("Oberon", GPU gfx1013), so the title's command buffers
-run on the hardware after a light translation, and its shaders run with small patches. Vulkan stays for
-presentation and as a fallback. It will likely run on a PS5 under Linux too.
+AMD BC-250. The BC-250 has the PS5's APU ("Oberon", GPU gfx1013), so a game's shaders run on it
+unmodified and its command buffers run as written, patched only where stock Linux needs it. Vulkan
+only shows the finished frame. It will likely run on a PS5 under Linux too.
 
 > [!IMPORTANT]
 > Not affiliated with Sony Interactive Entertainment or PlayStation. No games or system software are
@@ -13,7 +13,7 @@ presentation and as a fallback. It will likely run on a PS5 under Linux too.
 
 ## Install
 
-### SteamOS (recommended), Bazzite, CachyOS Handheld: Decky plugin
+### Decky plugin (SteamOS, Bazzite, CachyOS Handheld)
 
 1. Install [Decky Loader](https://decky.xyz) and turn on its developer mode
 2. Download the latest `KytyPS5-Native-*-Decky.zip` from [Releases](https://github.com/superkeka/KytyPS5-Native/releases)
@@ -41,7 +41,7 @@ Each game has a page in the plugin, also opened from the game's menu in the libr
 version) and its add-ons, each with a switch, and the game's own settings: its present mode
 (Mailbox by default; FIFO suits a game that runs faster than the display).
 
-### Other systems
+### Any distribution
 
 Download the latest `KytyPS5-Native-*-Linux-x86_64.tar.gz` from
 [Releases](https://github.com/superkeka/KytyPS5-Native/releases) and unpack it.
@@ -90,25 +90,25 @@ the options.
   </tr>
 </table>
 
-## Troubleshooting
-
-- [Ghost of Yōtei: infinite loading spinner and additional-content registrations](docs/ghost-of-yotei-additional-content.md)
-
 ## Requirements
 
-- BC-250 with SteamOS (tested), stock or patched amdgpu
-- Big games (Gran Turismo 7, Astro Bot): the modded P3.00 "Chipset Menu" BIOS with VRAM 512 MB
-  (Chipset > GFX Configuration > UMA Frame Buffer Size). More VRAM takes the RAM games need.
-  On the stock BIOS: `sudo ./bc250memcfg UMA_SIZE 512` with [bc250_memcfg](https://github.com/fanoush/bc250_memcfg), no flashing
-- GTT 14 GiB (`ttm.pages_limit=3670016`). Without it games over 8 GiB of guest memory stall loading
-- Recommended: `options amdgpu sched_policy=2 vm_update_mode=0 cwsr_enable=0`, or the patched amdgpu
+- BC-250 running Linux with the stock amdgpu driver
+- Memory for big games: VRAM 512 MB and GTT 14 GiB. More VRAM takes the RAM games need; without the
+  GTT limit games over 8 GiB of memory stall loading
+  - VRAM: on the modded P3.00 "Chipset Menu" BIOS, Chipset > GFX Configuration > UMA Frame Buffer
+    Size. On the stock BIOS, `sudo ./bc250memcfg UMA_SIZE 512` with
+    [bc250_memcfg](https://github.com/fanoush/bc250_memcfg), no flashing
+  - GTT: `ttm.pages_limit=3670016` on the kernel command line
+- `options amdgpu sched_policy=2 vm_update_mode=0 cwsr_enable=0` in a file under `/etc/modprobe.d/`.
+  Without them expect lower performance or hangs; a notice at launch says so
 
-The plugin sets the last two. Kernel modes and how to set them by hand: [`tools/bc250-amdgpu`](tools/bc250-amdgpu/README.md).
+The plugin sets the GTT limit and the amdgpu options. By hand, rebuild the initramfs if amdgpu loads
+from it, then reboot.
 
 ## Build
 
-On SteamOS inside a [Distrobox](https://distrobox.it/) container with Clang, CMake, Ninja,
-glslang and the SDL3 development libraries:
+With Clang, CMake, Ninja, glslang and the SDL3 development libraries (on an immutable system, inside
+a [Distrobox](https://distrobox.it/) container):
 
 ```bash
 git submodule update --init --recursive
@@ -123,7 +123,16 @@ The helper `kyty-lodhw` is built with the emulator.
 
 Code: [`src/graphics/native_gpu`](src/graphics/native_gpu).
 
-- [Streamed DCBs](docs/native-gpu-streamed-dcbs.md): the GPU starts while the translation goes on
+How a frame gets to the GPU:
+
+1. A scan walks the packet headers of the title's command buffer and splits it into segments the GPU's
+   command processor runs as written and the cuts between them (an interrupt, a wait on a word the CPU
+   writes, a register table it cannot load as written).
+2. The segments are called where they are, in the title's memory. Only the cuts are written anew.
+3. When the GPU is done the title is woken, and the finished frame goes to the display.
+
+- [How it works](docs/how-it-works.md): what runs where, and what is different from an emulator
+- [Streamed DCBs](docs/native-gpu-streamed-dcbs.md): the GPU starts while the scan goes on
 - [Debugging GPU hangs](docs/native-gpu-hang-debugging.md)
 - [PS5 legacy GCN mode](docs/ps5-legacy-gcn-mode.md)
 - [`tools/bc250-native-probe`](tools/bc250-native-probe/README.md): hardware probes
@@ -137,7 +146,7 @@ Third-party components keep their own licenses.
 
 ## Thanks
 
-- [KytyPS5](https://github.com/KytyPS5/KytyPS5): the translation layer this fork builds on
+- [KytyPS5](https://github.com/KytyPS5/KytyPS5): the PS5 compatibility layer this fork builds on
 - [InoriRus/Kyty](https://github.com/InoriRus/Kyty): the original Kyty
 - [shadps4-emu/shadPS4](https://github.com/shadps4-emu/shadPS4): PS4 memory, GPU aliasing, cache
   coherency and AVPlayer reference
