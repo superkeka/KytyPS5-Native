@@ -27,6 +27,8 @@ int Wake(volatile void* address, int32_t count);
 // counter): a store made before this call is seen by any waiter that is not counted yet, so a caller
 // that publishes a value and finds no waiter can skip the wake syscall.
 bool HasWaiters(volatile void* address);
+// True when a thread has ever slept on `address` (or an address sharing its counter): where a waiter may come again.
+bool HadWaiters(volatile void* address);
 
 } // namespace Libs::LibKernel::SyncOnAddress
 

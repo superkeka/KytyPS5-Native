@@ -1580,9 +1580,9 @@ static void GuestRtEndBoost(Pthread /*thread*/) {}
 #endif
 
 // The title's CPU masks, applied as the PS5 kernel applies them, with KYTY_THREAD_AFFINITY=1 (off by default: without the
-// PS5's strict priorities the masks alone cost Demon's Souls 19 -> 26.5 ms a frame on 3.11, its HighGraphics thread,
+// PS5's strict priorities the masks alone took one title from 19 to 26.5 ms a frame, its HighGraphics thread,
 // priority 699, then sharing CPUs 9 and 11 with job workers of priority 700 that spin, where the PS5 runs it first). The BC-250 with its CPU unlocked has the PS5's 16 logical CPUs in the same SMT pairs, so
-// guest CPU n is host CPU n: a title's job workers, pinned one per CPU (Demon's Souls: "BPE JobWorkerThread CPU0..12",
+// guest CPU n is host CPU n: a title's job workers, pinned one per CPU ("BPE JobWorkerThread CPU0..12",
 // masks 1 << n), each keep a CPU of their own, and a worker that spins does not take the time of the one that records
 // and submits the frame, which on 3.11 got about half a CPU and doubled the submission's wall time. CPUs 13-15, which
 // the PS5 keeps for the system, stay for Kyty's own threads. Bits past the host's CPUs are left out; a mask with none
