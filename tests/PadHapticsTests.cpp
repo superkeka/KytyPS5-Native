@@ -34,7 +34,7 @@ std::vector<Device>                   devices;
 std::vector<SDL_AudioStream*>         streams;
 Rumble                                rumble {};
 Uint64                                now        = 1000;
-int                                   audio_refs = 0, opens = 0, rumble_calls = 0;
+int                                   audio_refs = 0, opens = 0, rumble_calls = 0, rumble_reports = 0;
 bool                                  fail_open = false, fail_resume = false;
 int                                   actual_channels = 4;
 SDL_AudioDeviceID                     opened_device   = 0;
@@ -236,6 +236,7 @@ bool RumbleGamepad(SDL_Gamepad* pad, Uint16 large, Uint16 small, Uint32 duration
 	// SDL only sends a new report when the strengths change.
 	if (large != cached_rumble[id].large || small != cached_rumble[id].small) {
 		pad_rumble[id] = {large, small, duration};
+		rumble_reports++;
 	}
 	cached_rumble[id] = {large, small, duration};
 	rumble            = pad_rumble[id];
@@ -382,7 +383,7 @@ struct Fixture {
 		active_controller   = 1;
 		speaker_scale = vibration_scale = 1.0f;
 		now                 = 1000;
-		opens = rumble_calls = 0;
+		opens = rumble_calls = rumble_reports = 0;
 		fail_open = fail_resume = false;
 		actual_channels         = 4;
 	}
@@ -499,6 +500,33 @@ void TestRumbleFallbackGains() {
 	Check(pad_rumble[2].large == 32767 && pad_rumble[2].small == 0, "rumble within 50 ms was not held back");
 	queue({0.0f, 0.25f});
 	Check(pad_rumble[2].large == 0 && pad_rumble[2].small == 16383, "rumble after 50 ms did not go out");
+}
+
+void TestRumbleFallbackWireless() {
+	Fixture f;
+	wireless  = true;
+	auto port = Open();
+	// A wireless pad gets rumble made from haptics at most every 100 ms, in 16 steps per motor.
+	const auto queue = [&](uint64_t after_ms, std::array<float, 2> gains) {
+		now += after_ms;
+		(void)Haptics::Queue(port.get(), 2, pcm.data(), 2, 2, true, unity.data(), 1.0f, gains.data());
+	};
+	queue(51, {0.0f, 0.25f});
+	Check(pad_rumble[2].large == 0 && pad_rumble[2].small == 17476 && rumble_reports == 1,
+	      "wireless rumble is not in 16 steps");
+	queue(51, {0.4f, 0.0f});
+	Check(pad_rumble[2].small == 17476 && rumble_reports == 1, "wireless rumble within 100 ms was not held back");
+	queue(51, {0.4f, 0.0f});
+	Check(pad_rumble[2].large == 26214 && pad_rumble[2].small == 0 && rumble_reports == 2,
+	      "wireless rumble after 100 ms did not go out");
+	// A value in the same step sends no new report.
+	queue(101, {0.41f, 0.0f});
+	Check(pad_rumble[2].large == 26214 && rumble_reports == 2 && rumble.duration == 150,
+	      "a value in the same step sent a report");
+	// Silence still stops the motors at once.
+	queue(1, {0.0f, 0.0f});
+	Check(pad_rumble[2].large == 0 && pad_rumble[2].small == 0 && rumble_reports == 3,
+	      "wireless rumble did not stop at once");
 }
 
 void TestRumbleFallbackSwitch() {
@@ -1353,6 +1381,7 @@ int main() {
 	TestDiscoveryAndHotplug();
 	TestRumbleFallbackGains();
 	TestRumbleFallbackSwitch();
+	TestRumbleFallbackWireless();
 	TestSpeaker();
 	TestSpeakerUnplug();
 	TestSpeakerSwitchAndFailures();

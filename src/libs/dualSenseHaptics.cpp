@@ -56,7 +56,13 @@ constexpr uint32_t MAX_QUEUE_MS = 80;
 // than some Bluetooth links carry: BlueZ drops the controller, bluez#2431). Its haptics drive the rumble motors instead, at
 // most every MOTOR_MIN_MS, and its speaker plays nothing. USB is unchanged.
 constexpr uint64_t MOTOR_MIN_MS = 50;
-constexpr uint64_t STAT_MS      = 10000;
+// Rumble made from haptics on a wireless pad: at most every MOTOR_MIN_MS_WIRELESS, in MOTOR_LEVELS steps per motor (SDL
+// sends no report for an unchanged value, so nearby values cost nothing). A DualShock 4 over Bluetooth takes a 78-byte
+// output report per change; with up to 20 a second one lost its input while BlueZ reported EAGAIN on output writes
+// (PR #75). 10 a second is under a quarter of the ~47 a second that already drops some links (bluez#2431).
+constexpr uint64_t MOTOR_MIN_MS_WIRELESS = 100;
+constexpr uint32_t MOTOR_LEVELS          = 16;
+constexpr uint64_t STAT_MS               = 10000;
 
 void StatLine(Stream* stream, int controller, bool wireless) {
 	auto&          s   = stream->stat;
@@ -490,8 +496,14 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 				peak[ch] = std::max(peak[ch], std::fabs(value));
 			}
 		}
-		const auto to_motor = [](float v) {
-			return static_cast<uint16_t>(std::clamp(v * 2.0f, 0.0f, 1.0f) * 65535.0f);
+		const bool wireless = IsWireless(controller);
+		const auto to_motor = [wireless](float v) {
+			const float level = std::clamp(v * 2.0f, 0.0f, 1.0f);
+			if (wireless) {
+				constexpr float steps = MOTOR_LEVELS - 1;
+				return static_cast<uint16_t>(std::round(level * steps) / steps * 65535.0f);
+			}
+			return static_cast<uint16_t>(level * 65535.0f);
 		};
 		const uint16_t low  = to_motor(peak[0]);
 		const uint16_t high = to_motor(peak[1]);
@@ -502,7 +514,7 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 			const auto now    = SDL_GetTicks();
 			const bool silent = low == 0 && high == 0;
 			const bool was_on = stream->motor_low != 0 || stream->motor_high != 0;
-			if (silent ? !was_on : now - stream->motor_ms < MOTOR_MIN_MS) {
+			if (silent ? !was_on : now - stream->motor_ms < (wireless ? MOTOR_MIN_MS_WIRELESS : MOTOR_MIN_MS)) {
 				return static_cast<uint64_t>(frames) * 1000000 / stream->freq;
 			}
 			stream->motor_low  = low;
@@ -562,9 +574,9 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 		}
 	}
 	// The DualSense has one mono speaker, fed from the right channel of the speaker pair (RouteSpeaker). Titles fill
-	// a stereo speaker port differently: PPSA38500 writes its phone and police scanner audio to the left side only and
-	// leaves the right one silent, so the speaker stayed mute. A block whose right side is silent while the left one is
-	// not plays the left one on both; a title that feeds the right side (ASTRO BOT) is unchanged.
+	// a stereo speaker port differently: some write their phone and police scanner audio to the left side only and
+	// leave the right one silent, so the speaker stayed mute. A block whose right side is silent while the left one is
+	// not plays the left one on both; a title that feeds the right side is unchanged.
 	constexpr float kSilent = 1.0f / 65536;
 	if (stream->speaker && peak[1] <= kSilent && peak[0] > kSilent) {
 		for (uint32_t frame = 0; frame < frames; frame++) {
