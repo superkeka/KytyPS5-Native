@@ -145,6 +145,12 @@ bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size)
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t size);
+// A device's write to guest memory goes through the backing's alias, without the title's CPU mapping: where the bytes at
+// `vaddr` are, and in *length how many of the next `size` follow in one piece. nullptr: write to `vaddr` itself (the
+// range has no backing, or a cached copy waits for a store there). The caller keeps the range mapped meanwhile and calls
+// EndDeviceWrite with what it wrote.
+[[nodiscard]] void*    BeginDeviceWrite(uint64_t vaddr, uint64_t size, uint64_t* length);
+void                   EndDeviceWrite(uint64_t vaddr, uint64_t size);
 [[nodiscard]] uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size);
 void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 void                   InvalidateMemory(uint64_t vaddr, uint64_t size);

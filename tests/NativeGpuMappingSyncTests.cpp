@@ -15,11 +15,8 @@ using Libs::Graphics::NativeGpu::KfdEopLog;
 
 static std::promise<void> fence_entered, release_fence;
 static auto fence_release = release_fence.get_future();
-static std::promise<void> fence_entered2, release_fence2;
-static auto fence_release2 = release_fence2.get_future();
-static std::atomic<int> block_fence_slot{0};
+static std::atomic<bool> block_fence{false};
 static std::atomic<unsigned> fence_calls{0};
-static std::atomic<uint64_t> last_timeline_point{0};
 static std::atomic<uint64_t> last_kfd_alloc_va{0};
 static std::atomic<uint64_t> last_kfd_alloc_size{0};
 static std::atomic<uint64_t> last_kfd_create_page_offset{0};
@@ -34,17 +31,9 @@ extern "C" int __wrap_ioctl(int, unsigned long request, ...) {
   va_end(args);
   if (request == DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT) {
     ++fence_calls;
-    const auto *w = static_cast<const drm_syncobj_timeline_wait *>(argument);
-    if (w->points != 0) {
-      last_timeline_point = *reinterpret_cast<const uint64_t *>(w->points);
-    }
-    const int slot = block_fence_slot.exchange(0);
-    if (slot == 1) {
+    if (block_fence.exchange(false)) {
       fence_entered.set_value();
       fence_release.wait();
-    } else if (slot == 2) {
-      fence_entered2.set_value();
-      fence_release2.wait();
     }
   } else if (request == DRM_IOCTL_AMDGPU_GEM_USERPTR) {
     static uint32_t handle = 100;
@@ -93,8 +82,8 @@ struct GemBackingMappingTest {
     g->m_va_syncobj = 1; // all DRM calls are intercepted by __wrap_ioctl
     return g;
   }
-  static bool HasPending(const GemBacking &g) {
-    return g.m_has_pending_index.load(std::memory_order_acquire);
+  static void SetNet(GemBacking &g, uint64_t start, uint64_t size) {
+    g.m_net[0] = {start, size};
   }
 };
 } // namespace Libs::Graphics::NativeGpu
@@ -114,7 +103,7 @@ int main() {
         "binding retains its fence wait");
   Check(gem->MapView(base + 0x4000, 0x2000, 0x4000, PROT_READ | PROT_WRITE),
         "second MapView");
-  block_fence_slot = 1;
+  block_fence = true;
   auto writer = std::async(std::launch::async, [&] {
     return gem->BindView(base + 0x4000, 0x2000, 0x4000);
   });
@@ -158,77 +147,6 @@ int main() {
         "external protection replacement");
   Check(gem->IsGpuMapped(base + 0x2000) && !gem->IsGpuWritable(base + 0x2000),
         "external read-only protection");
-
-  // Concurrent writer unbind while BindView waits on its fence: m_lock must be
-  // released during WaitVaUpdates, and waking must NOT resurrect the unbound hole.
-  Check(gem->UnbindExternal(base, 0x8000), "clear external ranges");
-  Check(gem->UnbindView(base, 0x8000), "clear direct views");
-  Check(gem->MapView(base, 0x4000, 0, PROT_READ | PROT_WRITE), "remap base");
-  block_fence_slot = 2;
-  auto writer2 = std::async(std::launch::async, [&] {
-    return gem->BindView(base, 0x4000, 0);
-  });
-  Check(fence_entered2.get_future().wait_for(2s) == std::future_status::ready,
-        "writer2 reached fence");
-  auto unbinder = std::async(std::launch::async, [&] {
-    return gem->UnbindView(base + 0x1000, 0x2000);
-  });
-  Check(unbinder.wait_for(2s) == std::future_status::ready && unbinder.get(),
-        "concurrent UnbindView must not block behind WaitVaUpdates");
-  release_fence2.set_value();
-  Check(writer2.get(), "writer2 completes");
-  Check(gem->IsGpuWritable(base) && !gem->IsGpuMapped(base + 0x1000) &&
-            !gem->IsGpuMapped(base + 0x2000) && gem->IsGpuWritable(base + 0x3000),
-        "concurrent unbind hole not resurrected after wait");
-  Check(!Libs::Graphics::NativeGpu::GemBackingMappingTest::HasPending(*gem),
-        "no leaked pending entries after single wait");
-
-  // DeferVaSync must coalesce multiple BindViews into a single timeline wait,
-  // hold back publication until Flush(), and clip intervening erases/CPU remaps.
-  Check(gem->UnbindView(base, 0x8000), "reset before DeferVaSync");
-  const unsigned waits_before = fence_calls.load();
-  {
-    GemBacking::DeferVaSync defer(gem.get());
-    for (uint64_t off = 0; off < 0x8000; off += 0x2000) {
-      Check(gem->MapView(base + off, 0x2000, off, PROT_READ | PROT_WRITE),
-            "batched MapView");
-      Check(gem->BindView(base + off, 0x2000, off), "batched BindView");
-    }
-    Check(fence_calls.load() == waits_before,
-          "BindView inside DeferVaSync must not wait immediately");
-    Check(!gem->IsGpuWritable(base) && !gem->IsGpuWritable(base + 0x6000),
-          "deferred BindView must not publish before Flush");
-    Check(gem->UnbindView(base + 0x1000, 0x1000), "unbind inside DeferVaSync");
-    Check(gem->MapView(base + 0x2000, 0x2000, 0x2000, PROT_READ | PROT_WRITE),
-          "CPU-only remap inside DeferVaSync");
-  }
-  Check(fence_calls.load() == waits_before + 1,
-        "4 BindViews in DeferVaSync coalesce into exactly 1 timeline wait");
-  Check(gem->IsGpuWritable(base) && !gem->IsGpuMapped(base + 0x1000),
-        "deferred surviving tail published and unbound hole clipped");
-  Check(gem->IsGpuMapped(base + 0x2000) && !gem->IsGpuWritable(base + 0x2000),
-        "deferred CPU-only remap not clobbered by older BindView");
-  Check(gem->IsGpuWritable(base + 0x4000) && gem->IsGpuWritable(base + 0x6000),
-        "remaining deferred BindViews published after Flush");
-  Check(!Libs::Graphics::NativeGpu::GemBackingMappingTest::HasPending(*gem),
-        "pending index empty after DeferVaSync flush");
-
-  // DeferVaSync also coalesces BindExternal calls.
-  const unsigned ext_waits_before = fence_calls.load();
-  {
-    GemBacking::DeferVaSync defer(gem.get());
-    Check(gem->BindExternal(base, 0x2000, true), "deferred BindExternal 1");
-    Check(gem->BindExternal(base + 0x4000, 0x2000, false), "deferred BindExternal 2");
-    Check(fence_calls.load() == ext_waits_before,
-          "BindExternal inside DeferVaSync must not wait immediately");
-  }
-  Check(fence_calls.load() == ext_waits_before + 1,
-        "2 BindExternals coalesce into 1 wait");
-  Check(gem->UnbindView(base, 0x8000), "drop direct views to check external index");
-  Check(gem->IsGpuWritable(base) && gem->IsGpuMapped(base + 0x4000) &&
-            !gem->IsGpuWritable(base + 0x4000),
-        "deferred BindExternals published with expected writability");
-
   // KfdEopEvent Linux 7.3+ user-allocated 32 KiB signal page ABI (mock KFD + memfd).
   {
     const int fake_drm = ::memfd_create("kfd-signal-test", MFD_CLOEXEC);
@@ -267,6 +185,53 @@ int main() {
   }
 
   gem.reset();
+
+  // In a DeferVaSync scope the binds do not wait, under the lock or after it;
+  // who takes the point waits once, and only then are the old translations
+  // marked stale, before anybody sees the point as landed.
+  {
+    auto g = Libs::Graphics::NativeGpu::GemBackingMappingTest::Make();
+    Libs::Graphics::NativeGpu::GemBackingMappingTest::SetNet(
+        *g, base, 0x8000);
+    auto map = [&](uint64_t at) {
+      return g->MapView(base + at, 0x2000, at, PROT_READ | PROT_WRITE) &&
+             g->BindView(base + at, 0x2000, at);
+    };
+    fence_calls = 0;
+    const auto changes = g->VaChanges();
+    uint64_t point = 0;
+    {
+      GemBacking::DeferVaSync defer(g.get());
+      Check(map(0) && map(0x4000), "binds in a deferred scope");
+      {
+        GemBacking::DeferVaSync nested(g.get());
+        Check(map(0x2000) && nested.Take() == 0, "a nested scope keeps it");
+      }
+      point = defer.Take();
+    }
+    Check(point != 0 && fence_calls == 0, "no fence wait in the scope");
+    Check(g->IsGpuWritable(base + 0x4000), "published as bound");
+    Check(g->VaChanges() == changes && !g->VaLanded(point),
+          "not stale and not landed before the wait");
+    Check(g->WaitVaUpdates(50, point - 1) && fence_calls == 1 &&
+              !g->VaLanded(point),
+          "a wait for an earlier point");
+    const auto early = g->VaChanges();
+    Check(g->WaitVaUpdates(50, point) && fence_calls == 2 &&
+              g->VaLanded(point) && g->VaChanges() > early,
+          "one wait lands them all and marks the translations stale");
+    Check(g->WaitVaUpdates(50, point) && fence_calls == 2,
+          "a landed point needs no ioctl");
+    {
+      GemBacking::DeferVaSync defer(g.get());
+      Check(g->UnbindView(base, 0x2000) && map(0), "bind again");
+    }
+    Check(fence_calls == 3, "a scope left without Take waits once");
+    const auto before = g->VaChanges();
+    Check(g->UnbindView(base, 0x2000) && map(0) && fence_calls == 4 &&
+              g->VaChanges() > before,
+          "outside a scope each bind waits");
+  }
   ::munmap(reservation, 0x8000);
   std::puts("NativeGpuMappingSyncTests: passed (mock DRM/KFD; no GPU used)");
 }

@@ -43,6 +43,21 @@ int main() {
   Check(!index.Lookup(180).mapped && index.Lookup(179).backed,
         "independent mapping kinds");
 
+  GpuMappingIndex backed;
+  GpuMappingIndex::Range range{};
+  backed.Replace(Kind::Direct, {0x1000, 0x5000, true, 0x90000});
+  backed.Replace(Kind::External, {0x8000, 0x9000, true});
+  backed.Erase(Kind::Direct, 0x2000, 0x3000);
+  Check(backed.LookupDirect(0x1fff, &range) && range.begin == 0x1000 &&
+            range.end == 0x2000 && range.backing == 0x90000,
+        "head of a split keeps its backing");
+  Check(backed.LookupDirect(0x3000, &range) && range.begin == 0x3000 &&
+            range.end == 0x5000 && range.backing == 0x92000,
+        "tail of a split moves its backing");
+  Check(!backed.LookupDirect(0x2000, &range) &&
+            !backed.LookupDirect(0x8000, &range),
+        "holes and external ranges have no backing");
+
   // Differential coverage against byte-addressed state exercises overlapping
   // replacements, holes, boundary queries and split tails without duplicating
   // the interval implementation.

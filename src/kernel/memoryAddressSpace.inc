@@ -199,6 +199,24 @@ public:
 		return true;
 	}
 
+	// Where the alias holds the bytes at `vaddr`, and how many of the next `size` follow in one piece; nullptr for an
+	// unbacked page. Needs no lock (IsBacked); the caller keeps the range mapped while it uses the piece.
+	[[nodiscard]] uint8_t* AliasRun(uint64_t vaddr, uint64_t size, uint64_t* length) const {
+		const auto entry = size != 0 && UINT64_MAX - vaddr >= size ? LoadPage(vaddr >> PageBits) : 0;
+		if (entry == 0) {
+			return nullptr;
+		}
+		const auto end      = vaddr + size;
+		auto       stop     = (vaddr | PageMask) + 1u;
+		auto       expected = entry + 1u;
+		while (stop < end && LoadPage(stop >> PageBits) == expected) {
+			stop += PageMask + 1u;
+			++expected;
+		}
+		*length = std::min(stop, end) - vaddr;
+		return m_backing_base + (uint64_t {entry - 1u} << PageBits) + (vaddr & PageMask);
+	}
+
 	template <typename Gap>
 	void ReadSparseBacking(uint64_t vaddr, void* data, uint64_t size, Gap&& gap) const {
 		auto* destination = static_cast<uint8_t*>(data);
@@ -610,6 +628,10 @@ public:
 
 	[[nodiscard]] bool IsBacked(uint64_t vaddr, uint64_t size) const {
 		return m_backing->IsBacked(vaddr, size);
+	}
+
+	[[nodiscard]] uint8_t* AliasRun(uint64_t vaddr, uint64_t size, uint64_t* length) const {
+		return m_backing->AliasRun(vaddr, size, length);
 	}
 
 	template <bool copy_private>

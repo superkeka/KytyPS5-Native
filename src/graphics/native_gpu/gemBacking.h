@@ -74,13 +74,13 @@ inline int TimedMunmap(A... a) {
 //
 // The CPU side is a memfd, like the upstream backing: the guest views and the contiguous alias all
 // map it, its pages are allocated on first touch and the kernel may swap them. A game can map far
-// more direct memory than the BC-250 can keep resident (ASTRO BOT maps ~13 GiB of its 13.5 GiB
+// more direct memory than the BC-250 can keep resident (one maps ~13 GiB of its 13.5 GiB
 // budget and touches ~7 GiB), and GPU buffers cannot be swapped while submissions use them.
 //
 // The GPU side works in BlockSize() blocks of the backing. A block becomes resident when the CPU
 // has written to it, which the memfd shows as data (PromoteTouched, via SEEK_DATA), or when a
 // command buffer about to run references it (PromoteGuestRange: render targets, index buffers,
-// pointers in shader user data, as the PM4 translator reports them). Promotion creates a cached GTT
+// pointers in shader user data, as the PM4 forwarder reports them). Promotion creates a cached GTT
 // GEM buffer for the block, write-protects the block's views and alias slot, copies its data into
 // the buffer, maps them onto the buffer with their protection restored through a dma-buf export
 // (mmap through the DRM file only maps a buffer whole and from its start; a dma-buf mmap takes any
@@ -90,7 +90,7 @@ inline int TimedMunmap(A... a) {
 // work on them, which only matters for process_vm_readv (Kyty uses it for crash-report stacks).
 //
 // GPU mappings of blocks that are not resident point at one shared dummy buffer, so an access the
-// translator did not foresee reads garbage or loses its write instead of faulting: on this board a
+// forwarder did not foresee reads garbage or loses its write instead of faulting: on this board a
 // GPU page fault hangs the ring and can take the whole board down. DummyWritten() reports when the
 // GPU wrote there. The dummy holds memory the guest has; guest addresses with nothing mapped are
 // another matter: PRT mappings (AMDGPU_VM_PAGE_PRT, which read zeros and drop writes, as the PS5's
@@ -145,8 +145,8 @@ class GemBacking {
 public:
 	// Residency granularity. Listed in every submission, small blocks once cost CS time (16 MiB was
 	// ~600 buffers, 1.5-2 ms per CS); always-valid blocks (map residency, the default) are listed in
-	// none, so a block's size now only decides how much a partly used one wastes. ASTRO BOT in gameplay,
-	// 28.10: 64 MiB 12.0 GiB resident and 0.4 GB of RAM left, 16 MiB 11.7 GiB and 1.0 GB left (map-time
+	// none, so a block's size now only decides how much a partly used one wastes. A large title in
+	// gameplay: 64 MiB 12.0 GiB resident and 0.4 GB of RAM left, 16 MiB 11.7 GiB and 1.0 GB left (map-time
 	// residency reaches 11.5 GiB instead of 10.6), 3.9% late frames. KYTY_NATIVE_GPU_BLOCK_MIB: a power
 	// of two from 2 to 1024, default 16; 16 to 512 divide the 13.5 GiB backing evenly.
 	static uint64_t BlockSize() {
@@ -163,10 +163,10 @@ public:
 	// the GPU page table entries at map time, and command buffers carry no residency work (no
 	// per-draw references, no CPU-write scan before each submission) while every such block got
 	// resident (MapComplete). That is within a budget: the PS5's game memory is its own, here the
-	// system and Steam share it (ASTRO BOT maps 12.5 GiB of 15). A block that would leave less than
+	// system and Steam share it (a title maps up to 12.5 GiB of 15). A block that would leave less than
 	// KYTY_NATIVE_GPU_MAP_RESERVE_MIB (default 512) of available RAM and free swap stays out (MapBudgetAllows), and from then on
-	// submissions make blocks resident as they reference them, which costs the translator per-draw
-	// references for the whole game. The default was 1536 until 3.11: Demon's Souls (12688 MiB with its
+	// submissions make blocks resident as they reference them, which costs the forwarder per-draw
+	// references for the whole game. With 1536 a title (12688 MiB with its
 	// direct memory, Steam unloaded) then stopped at 12320 MiB and ran on references, its frames 18 ms
 	// median and 28% over 20 ms while moving; with 512 every block is resident and the same replay holds
 	// 16.6 ms, 2% over 20 ms, the system's own pages going to swap, which the budget now counts as room. KYTY_NATIVE_GPU_RESIDENCY=partial:
@@ -182,7 +182,7 @@ public:
 	// Direct memory is resident from its allocation, as on the PS5, where an allocation is physical memory the GPU
 	// reaches at once: sceKernelAllocateDirectMemory makes every block of it a buffer (PromoteBackingAtAlloc), with no
 	// MapReserve budget, so a mapping only binds views of buffers and nothing waits for a promotion, the dummy or a
-	// move (ASTRO BOT allocates 12406 MiB, Demon's Souls 12288, GT7 10562: all resident with Steam unloaded, the
+	// move (titles allocate up to 12406 MiB: all resident with Steam unloaded, the
 	// system's own pages in swap). A block that cannot be made resident (out of RAM) ends that: the log says the game
 	// runs in a non-PS5 mode, and the rest goes the map-time way. KYTY_NATIVE_GPU_RESIDENCY=map starts at map time,
 	// =partial on reference only.
@@ -203,9 +203,10 @@ public:
 		return on;
 	}
 
-	// Defers end-of-call WaitVaUpdates() inside VaSync::~VaSync() on the current thread until the
+	// Defers the WaitVaUpdates() of the current thread's mapping calls (VaSync) until the
 	// outermost DeferVaSync scope ends, coalescing many individual AMM/batch page-table waits into
-	// a single DRM timeline syncobj wait at the highest timeline point recorded by the batch.
+	// a single DRM timeline syncobj wait at the highest timeline point recorded by the batch. The views are published as
+	// they are made: nothing may go on them before that wait, which the scope's owner, or who Take()s the point, sees to.
 	class DeferVaSync {
 	public:
 		explicit DeferVaSync(const GemBacking* g): m_gem(VaBatchSyncWanted() ? g : nullptr) {
@@ -223,17 +224,21 @@ public:
 			}
 		}
 		~DeferVaSync() { Flush(); }
+		// Ends the outermost scope without the wait: the point its updates reach, for WaitVaUpdates (0: none to wait for).
+		[[nodiscard]] uint64_t Take() {
+			if (!m_owner) {
+				return 0;
+			}
+			auto&          s     = DeferredVa();
+			const uint64_t point = s.point;
+			s                    = {};
+			m_owner              = false;
+			return point;
+		}
 		void Flush() {
 			if (m_owner) {
-				auto&          s     = DeferredVa();
-				const uint64_t point = s.point;
-				s.depth              = 0;
-				s.point              = 0;
-				s.gem                = nullptr;
-				m_owner              = false;
-				if (point != 0) {
+				if (const uint64_t point = Take(); point != 0) {
 					m_gem->WaitVaUpdates(50, point);
-					m_gem->PublishPendingMappings(point);
 				}
 			} else if (m_nested) {
 				DeferredVa().depth--;
@@ -284,7 +289,7 @@ public:
 	// Map-time residency for backing bytes [offset, offset + size) before their new view is bound: BindView then maps
 	// the view straight onto the blocks' buffers. Bound first, the view would map the dummy and PromoteAtMap would
 	// replace it; amdgpu writes the invalid entries of a replaced or cleared mapping only after the VM's running CS
-	// jobs end, and every page-table update after it waits in line (GT7 loading a race: updates 50 ms and more
+	// jobs end, and every page-table update after it waits in line (while a title loads: updates 50 ms and more
 	// late, its compute queues read pages whose entries were not written yet). Returns how many blocks were promoted.
 	uint32_t PromoteBackingAtMap(uint64_t offset, uint64_t size) {
 		if (size == 0 || !EnsureRange(offset, size)) {
@@ -339,7 +344,7 @@ public:
 
 	// With map residency, blocks are VM_ALWAYS_VALID buffers, the way PS5 memory is always in the GPU
 	// page tables: the kernel keeps them valid for every submission of this VM, so submissions list
-	// none of them (a listed buffer costs the CS ioctl ~2 us; ASTRO BOT has ~800 blocks). Such a buffer
+	// none of them (a listed buffer costs the CS ioctl ~2 us, and there are ~800 blocks). Such a buffer
 	// has no dma-buf (the kernel refuses the export) and its DRM mmap only maps it whole from its start,
 	// so CPU views map it whole and mremap the piece they need into place (MapBoPiece).
 	// KYTY_NATIVE_GPU_ALWAYS_VALID=0 keeps listed, exportable blocks.
@@ -382,8 +387,8 @@ public:
 		}();
 		return on;
 	}
-	// KYTY_NATIVE_GPU_PRT_NET_AUDIT=1: the translator logs the references it sees into the net ("reads the PRT net
-	// (zeros)"), so the net does not hide translation bugs (a zero base is a translator error to fix). Log only.
+	// KYTY_NATIVE_GPU_PRT_NET_AUDIT=1: the forwarder logs the references it sees into the net ("reads the PRT net
+	// (zeros)"), so the net does not hide forwarding bugs (a zero base is a forwarder error to fix). Log only.
 	static bool PrtNetAudit() {
 		static const bool on = [] {
 			const char* v = std::getenv("KYTY_NATIVE_GPU_PRT_NET_AUDIT");
@@ -509,7 +514,7 @@ public:
 		const double ms = static_cast<double>(t1.tv_sec - t0.tv_sec) * 1e3 + static_cast<double>(t1.tv_nsec - t0.tv_nsec) / 1e6;
 		std::fprintf(stderr,
 		             "GemBacking: PRT net over %s (KYTY_NATIVE_GPU_PRT_NET=%s, %.2f ms%s): unmapped guest GPU addresses read 0 and "
-		             "drop writes; KYTY_NATIVE_GPU_PRT_NET=ps5 with KYTY_NATIVE_GPU_PRT_NET_AUDIT=1 logs the translator's references "
+		             "drop writes; KYTY_NATIVE_GPU_PRT_NET=ps5 with KYTY_NATIVE_GPU_PRT_NET_AUDIT=1 logs the forwarder's references "
 		             "into it\n",
 		             where.c_str(), name, ms, landed ? "" : ", page-table update NOT signaled");
 		return true;
@@ -603,7 +608,7 @@ public:
 			return false;
 		}
 		std::lock_guard<std::mutex> lock(m_lock);
-		EraseMappingIndexUnlocked(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
+		m_mapping_index.Erase(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
 		bool ok = ForEachBackingPiece(offset, size,
 		                              [&](const Bo& bo, uint64_t bo_size, uint64_t inner, bool resident, bool carved, uint64_t done, uint64_t part) {
 			void* const dst = reinterpret_cast<void*>(vaddr + done);
@@ -622,7 +627,7 @@ public:
 		if (ok) {
 			EraseViewsUnlocked(vaddr, size);
 			SetViewUnlocked(vaddr, View {size, offset, false});
-			ReplaceMappingIndexUnlocked(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, false});
+			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, false, offset});
 		}
 		return ok;
 	}
@@ -631,13 +636,14 @@ public:
 	// address the CPU view uses, so guest pointers are valid on the GPU unchanged: resident blocks
 	// map their buffer, the others the dummy, a display buffer's bytes their carve (plain page flags, as
 	// CarveGuestRange maps them). REPLACE drops whatever was mapped there before. All guest memory is
-	// mapped readable, writable and executable (shaders live in guest memory).
-	bool BindView(uint64_t vaddr, uint64_t size, uint64_t offset) {
+	// mapped readable, writable and executable (shaders live in guest memory). `remap`: the same bytes were mapped there
+	// with another MTYPE.
+	bool BindView(uint64_t vaddr, uint64_t size, uint64_t offset, bool remap = false) {
 		if (size == 0 || !EnsureRange(offset, size)) {
 			return false;
 		}
 		std::unique_lock<std::mutex> lock(m_lock);
-		EraseMappingIndexUnlocked(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
+		m_mapping_index.Erase(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
 		VaSync                      va_sync(*this, lock, !InPrtApertureUnlocked(vaddr, size));
 		const bool                  over_prt = PreSplitNetUnlocked(vaddr, size);
 		// The pre-split's PRT ops stay their own ioctls (see PreSplitNetUnlocked); the view's pieces go out together.
@@ -650,8 +656,14 @@ public:
 			return VaReplace(resident ? bo.handle : m_dummy.handle, vaddr + done, inner, offset + done, part) == 0;
 		});
 		ok = batch.Flush() == 0 && ok;
-		if (over_prt) {
-			MarkVaStale(); // a KFD queue may hold the PRT translations (zeros) of the hole
+		if (over_prt || remap) {
+			// A KFD queue may hold the old translations (the PRT ones, zeros, of a hole). The flush for it must come after the
+			// update: with the wait below under m_lock it does (FlushKfdTlb takes it), with the wait deferred WaitVaUpdates marks.
+			if (va_sync.Deferred()) {
+				m_va_stale_point.store(m_va_point, std::memory_order_release);
+			} else {
+				MarkVaStale();
+			}
 		}
 		auto it = m_views.find(vaddr);
 		if (it != m_views.end() && it->second.size == size && it->second.offset == offset) {
@@ -660,30 +672,24 @@ public:
 			EraseViewsUnlocked(vaddr, size);
 			SetViewUnlocked(vaddr, View {size, offset, true});
 		}
-		// Publish only after the page-table wait lands, without holding m_lock during the wait and
-		// while honoring DeferVaSync coalescing. Any intervening erase/remap clips the pending range
-		// so a stale bind cannot resurrect an unbound view.
+		// Publish only after the existing page-table wait (in a DeferVaSync scope: see there). Unrelated lookups can proceed
+		// while it waits; a pending/replaced range is not advertised as ready for GPU writes.
+		va_sync.Finish();
 		if (ok) {
-			const GpuMappingIndex::Range range {vaddr, vaddr + size, true};
-			if (const uint64_t pt = va_sync.PendingPoint(); pt != 0) {
-				QueuePendingMappingUnlocked(GpuMappingIndex::Kind::Direct, range, pt);
-			} else {
-				ReplaceMappingIndexUnlocked(GpuMappingIndex::Kind::Direct, range);
-			}
+			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, true, offset});
 		}
-		va_sync.Finish(true);
 		return ok;
 	}
 
 	// The guest memory type of backing bytes [offset, offset + size), as direct memory is allocated.
-	// The PS5 kernel maps the title's shared memory (type 12, SCE_KERNEL_MTYPE_C_SHARED: ASTRO BOT and My
-	// First Gran Turismo keep there the labels the CPU reads and writes) with MTYPE C_RW_S, and its
+	// The PS5 kernel maps the title's shared memory (type 12, SCE_KERNEL_MTYPE_C_SHARED: titles
+	// keep there the labels the CPU reads and writes) with MTYPE C_RW_S, and its
 	// GPU-only memory (11, SCE_KERNEL_MTYPE_C) with C_RW_US, amdgpu's NC. Views of a coherent type map
 	// with CoherentMtype(), the others with the default (NC). On by default for type 12 where amdgpu has
 	// C_RW_S (the patched one), as on the PS5: the GPU then reads the title's CPU stores without stale
 	// GL2 lines, and KFD queues need no GL2 write-back and invalidate before each IB (KfdQueue::Submit).
-	// Gran Turismo 7 race: frames over 20 ms 1.7% instead of 3.9%, 58 fps instead of 54. The stock
-	// amdgpu would map it CC, which cost GT7 its GPU time (median 15.2 ms instead of 13.3, 90th
+	// In a race: frames over 20 ms 1.7% instead of 3.9%, 58 fps instead of 54. The stock
+	// amdgpu would map it CC, which cost GPU time (median 15.2 ms instead of 13.3, 90th
 	// percentile 25 ms, 50 fps): there it stays NC with the invalidates unless asked for.
 	// KYTY_NATIVE_GPU_COHERENT_TYPES: comma-separated types (12 as the PS5); "none" maps everything NC.
 	// A map with a type and mtypeprotect re-type the bytes they cover (the PS5 keeps the type with the direct memory
@@ -743,8 +749,7 @@ public:
 			}
 		}
 		if (gpu) {
-			BindView(vaddr, size, offset);
-			MarkVaStale(); // KFD queues may hold the old translations
+			BindView(vaddr, size, offset, true);
 		}
 	}
 
@@ -887,7 +892,7 @@ public:
 	}
 	// sceKernelSetPrtAperture (index 0-2): on PS5 the GPU reads zeros from, and drops writes to, the
 	// pages of a PRT aperture that nothing is mapped at. Titles map sparse resources into one piece by
-	// piece and clear them whole (My First Gran Turismo's track load), which here faulted and hung the
+	// piece and clear them whole (while a level loads), which here faulted and hung the
 	// gfx ring. The holes get PRT mappings, which behave the same; guest mappings replace them
 	// (REPLACE), and unbinding one gives the hole back. Inside the PRT net the holes are PRT with or
 	// without an aperture: an aperture's removal leaves them so, and a new one there has nothing to map.
@@ -943,8 +948,22 @@ public:
 		uint64_t len;
 	};
 	bool DmabufPieces(uint64_t vaddr, uint64_t size, std::vector<DmabufPiece>& out) const {
-		std::lock_guard<std::mutex> lock(m_lock);
+		// Every flip asks for its display buffer, and a mapping call holds m_lock through its ioctls: the last answers are
+		// kept by backing range. An exported buffer stays where it is, until a carve takes its place.
+		GpuMappingIndex::Range r {};
+		const bool             one_range = size != 0 && m_mapping_index.LookupDirect(vaddr, &r) && size <= r.end - vaddr;
+		const uint64_t         start     = r.backing + (vaddr - r.begin);
+		if (one_range) {
+			std::lock_guard<std::mutex> known(m_dmabuf_known_mutex);
+			for (const auto& k: m_dmabuf_known) {
+				if (k.start == start && k.size == size) {
+					out = k.pieces;
+					return true;
+				}
+			}
+		}
 		out.clear();
+		std::lock_guard<std::mutex> lock(m_lock);
 		uint64_t covered = 0;
 		uint64_t next    = vaddr;
 		bool     ok      = true;
@@ -967,7 +986,17 @@ public:
 				return true;
 			});
 		});
-		return ok && covered == size;
+		if (!ok || covered != size) {
+			return false;
+		}
+		if (uint64_t b = 0; one_range && ResolveContiguousUnlocked(vaddr, size, &b) && b == start) {
+			std::lock_guard<std::mutex> known(m_dmabuf_known_mutex);
+			if (m_dmabuf_known.size() >= 16) {
+				m_dmabuf_known.erase(m_dmabuf_known.begin());
+			}
+			m_dmabuf_known.push_back({start, size, out});
+		}
+		return true;
 	}
 
 	// Makes the blocks behind guest addresses [vaddr, vaddr + size) resident, through whichever views
@@ -1051,15 +1080,40 @@ public:
 	// the alias, which is always readable whatever the guest's own protection. Returns the bytes
 	// copied, 0 when `vaddr` is not backed.
 	uint64_t ReadGuest(uint64_t vaddr, void* dst, uint64_t size) const {
+		uint64_t       lo = 0, hi = 0;
+		const uint8_t* base = GuestViewRange(vaddr, &lo, &hi);
+		if (base == nullptr) {
+			return 0;
+		}
+		const uint64_t n = std::min(size, hi - vaddr);
+		std::memcpy(dst, base + (vaddr - lo), n);
+		return n;
+	}
+
+	// Guest memory [vaddr, vaddr + size) in place through the alias when one view holds all of it, else nullptr. The alias
+	// stays mapped at the same address for the backing's life; what it shows is the guest's memory as it is now.
+	[[nodiscard]] const uint8_t* GuestView(uint64_t vaddr, uint64_t size) const {
+		uint64_t lo = 0, hi = 0;
+		const uint8_t* base = GuestViewRange(vaddr, &lo, &hi);
+		return base != nullptr && size <= hi - vaddr ? base + (vaddr - lo) : nullptr;
+	}
+	// The view holding `vaddr`: its guest range [*lo, *hi) and where its first byte is in the alias; nullptr when none.
+	// Without m_lock where it can: mapping memory holds that one through its ioctls, and command preparation must not wait
+	// for them. A range being replaced is not in the index, and is looked up behind its writer.
+	[[nodiscard]] const uint8_t* GuestViewRange(uint64_t vaddr, uint64_t* lo, uint64_t* hi) const {
+		if (GpuMappingIndex::Range r {}; m_mapping_index.LookupDirect(vaddr, &r)) {
+			*lo = r.begin;
+			*hi = r.end;
+			return m_alias + r.backing;
+		}
 		std::lock_guard<std::mutex> lock(m_lock);
 		auto it = FindViewUnlocked(vaddr);
 		if (it == m_views.end()) {
-			return 0;
+			return nullptr;
 		}
-		const uint64_t skip = vaddr - it->first;
-		const uint64_t n    = std::min(size, it->second.size - skip);
-		std::memcpy(dst, m_alias + it->second.offset + skip, n);
-		return n;
+		*lo = it->first;
+		*hi = it->first + it->second.size;
+		return m_alias + it->second.offset;
 	}
 
 	// Copies `size` bytes to guest memory at `vaddr` (clipped to the view holding it) through the
@@ -1202,7 +1256,7 @@ public:
 		// userptr cannot fault in an unreadable page, which fails the whole submission, so register one
 		// buffer per readable slice and skip the holes.
 		// Executable slices are CPU instructions; shaders live in data. Each registered byte costs every
-		// submission a page walk (ASTRO BOT's program text is most of its 267 MiB of userptr), so
+		// submission a page walk (program text is most of one title's 267 MiB of userptr), so
 		// they are left out unless KYTY_NATIVE_GPU_BIND_CODE=1.
 		static const bool bind_code = [] {
 			const char* v = std::getenv("KYTY_NATIVE_GPU_BIND_CODE");
@@ -1215,16 +1269,10 @@ public:
 			}
 			any = RegisterExternalUnlocked(s, sz, gpu_write && writable, pending) || any;
 		});
-		if (const uint64_t pt = va_sync.PendingPoint(); pt != 0) {
-			for (const auto& range: pending) {
-				QueuePendingMappingUnlocked(GpuMappingIndex::Kind::External, range, pt);
-			}
-		} else {
-			for (const auto& range: pending) {
-				ReplaceMappingIndexUnlocked(GpuMappingIndex::Kind::External, range);
-			}
+		va_sync.Finish();
+		for (const auto& range: pending) {
+			m_mapping_index.Replace(GpuMappingIndex::Kind::External, range);
 		}
-		va_sync.Finish(true);
 		return any;
 	}
 
@@ -1241,7 +1289,7 @@ public:
 		ClearExternalRangeUnlocked(vaddr, size, pending);
 		MapNetHolesUnlocked(vaddr, size, false); // CloseExternal left the net's holes PRT
 		for (const auto& range: pending) {
-			ReplaceMappingIndexUnlocked(GpuMappingIndex::Kind::External, range);
+			m_mapping_index.Replace(GpuMappingIndex::Kind::External, range);
 		}
 		return true;
 	}
@@ -1260,7 +1308,7 @@ public:
 	[[nodiscard]] uint64_t VaChanges() const { return m_va_changes.load(std::memory_order_acquire); }
 	void MarkVaStale() const { m_va_changes.fetch_add(1, std::memory_order_release); }
 
-	// A buffer whose GPU mappings moved elsewhere is freed only once KFD queues no longer translate to it. A CS job
+	// A buffer whose GPU mappings moved elsewhere is freed only once KFD queues no longer forward to it. A CS job
 	// can not reach it (freeing an always-valid buffer syncs to every submission of the VM), but a KFD queue keeps its
 	// TLB entries until the next KFD TLB flush (FlushKfdTlb, the submitter's flush before a KFD submission), and with
 	// explicit-sync page-table updates nothing else delays the free: an ACB still running could write through them
@@ -1569,6 +1617,10 @@ public:
 		}
 		MarkVaStale(); // KFD queues may hold translations to the block buffers: flushed before the next KFD submission
 		m_carves[b] = Carve {bo, size, true};
+		{
+			std::lock_guard<std::mutex> known(m_dmabuf_known_mutex);
+			m_dmabuf_known.clear();
+		}
 		m_handles_gen.fetch_add(1, std::memory_order_release);
 		m_carved_bytes += size;
 		uint64_t usable = 0;
@@ -1758,7 +1810,7 @@ private:
 	}
 
 	// GEM_VA's page-table update runs on the SDMA after the ioctl returns. A CS job waits for it, a KFD queue does not:
-	// GT7 mapped new blocks while loading a race and its compute waves read them before their entries were written
+	// A title mapped new blocks while loading and its compute waves read them before their entries were written
 	// (SQC and TCP faults in VMID 8, the gfx ring hung behind them). Each VaOp puts its update's fence on a timeline
 	// syncobj, and a mapping call returns once the last one signaled (VaSync), as the PS5 writes the GPU page tables
 	// at map time. Bounded at 50 ms: an update may wait for GPU work, which may wait for the caller.
@@ -1816,7 +1868,7 @@ private:
 	// Every GEM_VA carries AMDGPU_VM_EXPLICIT_SYNC (KYTY_NATIVE_GPU_VA_EXPLICIT=0: none), as the PS5 kernel writes page
 	// tables without waiting for the GPU. Without it an unmap or a REPLACE (a promotion off the dummy, a view
 	// rebound) waits in the kernel for every CS job of this VM (EQ_OWNER), and the one SDMA entity runs page-table
-	// updates in order, so every update behind it waits too (50 ms and more under GT7's loads). The kernel honours
+	// updates in order, so every update behind it waits too (50 ms and more under a title's loads). The kernel honours
 	// it for a freed mapping only when its buffer is always valid or the mapping is PRT (amdgpu_vm.c,
 	// amdgpu_vm_update_ctx_add_freed_mapping): the blocks and the dummy are, external ranges stay implicit. Unmaps
 	// then leave PRT behind (UnbindView). Needs map residency (always-valid blocks); probed with a CLEAR.
@@ -1838,10 +1890,12 @@ private:
 		             m_va2 ? (m_va_flag10 ? "GEM_VA2 batches, GEM_VA flag for CLEAR" : "GEM_VA2 batches, CLEAR implicit")
 		                   : "GEM_VA flag");
 	}
+
+public:
 	// Waits for the page-table update of the last VaOp, or of timeline point `at` when not 0 (taken under m_lock by a
 	// caller that no longer holds it), up to `timeout_ms`. False on a timeout or an error.
 	bool WaitVaUpdates(int timeout_ms = 50, uint64_t at = 0) const {
-		if (m_va_syncobj == 0) {
+		if (m_va_syncobj == 0 || (at != 0 && VaLanded(at))) {
 			return true;
 		}
 		const uint32_t handle = m_va_syncobj;
@@ -1882,18 +1936,28 @@ private:
 				             static_cast<unsigned long long>(m_va_waits.load()), ops.c_str());
 			}
 		}
+		uint64_t landed = m_va_landed.load(std::memory_order_acquire);
+		if (m_va_stale_point.load(std::memory_order_acquire) > landed) {
+			MarkVaStale(); // BindView in a DeferVaSync scope: before anyone takes the point for landed
+		}
+		while (r == 0 && landed < point && !m_va_landed.compare_exchange_weak(landed, point, std::memory_order_acq_rel)) {
+		}
 		return r == 0;
 	}
+	// Whether a wait has seen the page-table updates up to timeline point `point` done.
+	[[nodiscard]] bool VaLanded(uint64_t point) const { return point <= m_va_landed.load(std::memory_order_acquire); }
+
+private:
 	// In a mapping call, after its lock: on leaving, waits for the page-table updates its VaOps started (and every
-	// one before them, which run in order): views, promotions (the dummy's garbage read as descriptors sent GT7's
+	// one before them, which run in order): views, promotions (the dummy's garbage read as descriptors sent a title's
 	// waves to random addresses), external ranges, an aperture change. Not a view inside a PRT aperture, whose holes
-	// read zeros until the update lands (Demon's Souls maps sparse textures there constantly: 2 ms a frame waiting),
+	// read zeros until the update lands (a title may map sparse textures there constantly: 2 ms a frame waiting),
 	// and not unmapping. The PRT net does not widen that exception: a view the title maps must be in the page tables
 	// when the call returns, as on the PS5, whether zeros or nothing were there before.
 	// At the end of the call the wait comes after the call's lock is released: the point waited for is taken under the
 	// lock, so the call still returns once its own updates (and the ones before them) are in the page tables, while
 	// other mapping calls and the submission path, which take m_lock too, need not stand behind the GPU's update. An
-	// explicit Finish() mid-call, before more work under the lock, still waits holding it.
+	// explicit Finish() mid-call, before more work under the lock, still waits holding it, unless the wait is deferred.
 	struct DeferredVaState {
 		const GemBacking* gem   = nullptr;
 		uint64_t          point = 0;
@@ -1902,87 +1966,6 @@ private:
 	static DeferredVaState& DeferredVa() {
 		thread_local DeferredVaState state {};
 		return state;
-	}
-
-	struct PendingMapping {
-		uint64_t begin    = 0;
-		uint64_t end      = 0;
-		bool     writable = false;
-		uint64_t point    = 0;
-	};
-	using PendingMap = std::map<uint64_t, PendingMapping>;
-
-	PendingMap& PendingForUnlocked(GpuMappingIndex::Kind kind) const {
-		return kind == GpuMappingIndex::Kind::Direct ? m_pending_direct : m_pending_external;
-	}
-	void UpdateHasPendingUnlocked() const {
-		m_has_pending_index.store(!m_pending_direct.empty() || !m_pending_external.empty(),
-		                          std::memory_order_release);
-	}
-	void ErasePendingUnlocked(GpuMappingIndex::Kind kind, uint64_t begin, uint64_t end) const {
-		auto& pending = PendingForUnlocked(kind);
-		if (pending.empty() || begin >= end) {
-			return;
-		}
-		auto it = pending.upper_bound(begin);
-		if (it != pending.begin()) {
-			--it;
-		}
-		bool changed = false;
-		while (it != pending.end() && it->first < end) {
-			const PendingMapping old = it->second;
-			if (old.end <= begin) {
-				++it;
-				continue;
-			}
-			it      = pending.erase(it);
-			changed = true;
-			if (old.begin < begin) {
-				pending.emplace(old.begin, PendingMapping {old.begin, begin, old.writable, old.point});
-			}
-			if (old.end > end) {
-				pending.emplace(end, PendingMapping {end, old.end, old.writable, old.point});
-			}
-		}
-		if (changed) {
-			UpdateHasPendingUnlocked();
-		}
-	}
-	void EraseMappingIndexUnlocked(GpuMappingIndex::Kind kind, uint64_t begin, uint64_t end) const {
-		ErasePendingUnlocked(kind, begin, end);
-		m_mapping_index.Erase(kind, begin, end);
-	}
-	void ReplaceMappingIndexUnlocked(GpuMappingIndex::Kind kind, GpuMappingIndex::Range range) const {
-		ErasePendingUnlocked(kind, range.begin, range.end);
-		m_mapping_index.Replace(kind, range);
-	}
-	void QueuePendingMappingUnlocked(GpuMappingIndex::Kind kind, GpuMappingIndex::Range range, uint64_t point) const {
-		if (range.begin >= range.end) {
-			return;
-		}
-		ErasePendingUnlocked(kind, range.begin, range.end);
-		PendingForUnlocked(kind).emplace(range.begin,
-		                                 PendingMapping {range.begin, range.end, range.writable, point});
-		m_has_pending_index.store(true, std::memory_order_release);
-	}
-	void PublishPendingMappings(uint64_t point) const {
-		if (!m_has_pending_index.load(std::memory_order_acquire)) {
-			return;
-		}
-		std::lock_guard<std::mutex> lock(m_lock);
-		auto                        drain = [&](GpuMappingIndex::Kind kind, PendingMap& pending) {
-			for (auto it = pending.begin(); it != pending.end();) {
-				if (it->second.point <= point) {
-					m_mapping_index.Replace(kind, {it->second.begin, it->second.end, it->second.writable});
-					it = pending.erase(it);
-				} else {
-					++it;
-				}
-			}
-		};
-		drain(GpuMappingIndex::Kind::Direct, m_pending_direct);
-		drain(GpuMappingIndex::Kind::External, m_pending_external);
-		UpdateHasPendingUnlocked();
 	}
 
 	struct VaSync {
@@ -1994,29 +1977,22 @@ private:
 		VaSync(const GemBacking& b, std::unique_lock<std::mutex>& l, bool wait = true)
 		    : g(b), start(b.m_va_point), on(wait), lock(&l) {}
 		~VaSync() { Finish(true); }
-		[[nodiscard]] uint64_t PendingPoint() const {
-			return (on && g.m_va_syncobj != 0 && g.m_va_point != start) ? g.m_va_point : 0;
-		}
+		[[nodiscard]] bool Deferred() const { return on && DeferredVa().depth != 0 && DeferredVa().gem == &g; }
 		void Finish(bool release = false) {
 			if (on && g.m_va_point != start) {
 				const uint64_t point = g.m_va_point;
-				if (release) {
+				if (Deferred()) {
 					auto& d = DeferredVa();
-					if (d.depth != 0 && d.gem == &g) {
-						if (point > d.point) {
-							d.point = point;
-						}
-						if (lock != nullptr && lock->owns_lock()) {
-							lock->unlock();
-						}
-						on = false;
-						return;
+					d.point = std::max(d.point, point);
+					if (release && lock != nullptr && lock->owns_lock()) {
+						lock->unlock();
 					}
+					on = false;
+					return;
 				}
 				if (release && lock != nullptr && lock->owns_lock()) {
 					lock->unlock();
 					g.WaitVaUpdates(50, point);
-					g.PublishPendingMappings(point);
 				} else {
 					g.WaitVaUpdates();
 				}
@@ -2472,7 +2448,7 @@ private:
 	}
 
 	// KYTY_DIRECT_PRESENT_VRAM_MIB (default 160): what the carves may take of VRAM together. Measured with
-	// ASTRO BOT running, 512 MiB of CPU-visible VRAM had 473 MiB in use, ~364 MiB of it Kyty's own Vulkan
+	// a title running, 512 MiB of CPU-visible VRAM had 473 MiB in use, ~364 MiB of it Kyty's own Vulkan
 	// allocations and ~160 MiB Xwayland's, none pinned (TTM moves them to GTT when VRAM runs short), so the
 	// rule is this cap alone. A refusal leaves the buffer in GTT, presented through Vulkan.
 	static uint64_t CarveBudget() {
@@ -2505,24 +2481,25 @@ private:
 
 	// Maps bytes [inner, inner + len) of `bo` (of `bo_size` bytes) at exactly `dst` with `prot`,
 	// replacing whatever was there. A dma-buf maps from any page offset; an always-valid buffer is
-	// mapped whole elsewhere, the piece moved to `dst` (one mremap, atomic for other threads) and the
-	// rest unmapped. Safe on the mover thread.
+	// mapped up to the piece's end elsewhere (DRM maps a buffer only from its start), the piece moved to `dst` (one
+	// mremap, atomic for other threads) and the bytes before it unmapped. Safe on the mover thread.
 	bool MapBoPiece(const Bo& bo, uint64_t bo_size, uint64_t inner, uint64_t len, int prot, void* dst) const {
 		if (bo.dmabuf_fd >= 0) {
 			return TimedMmap(dst, len, prot, MAP_SHARED | MAP_FIXED, bo.dmabuf_fd, static_cast<off_t>(inner)) == dst;
 		}
+		if (inner + len > bo_size) {
+			return false;
+		}
+		if (inner == 0) {
+			return TimedMmap(dst, len, prot, MAP_SHARED | MAP_FIXED, m_drm_fd, static_cast<off_t>(bo.mmap_offset)) == dst;
+		}
 		auto* whole =
-		    static_cast<uint8_t*>(TimedMmap(nullptr, bo_size, prot, MAP_SHARED, m_drm_fd, static_cast<off_t>(bo.mmap_offset)));
+		    static_cast<uint8_t*>(TimedMmap(nullptr, inner + len, prot, MAP_SHARED, m_drm_fd, static_cast<off_t>(bo.mmap_offset)));
 		if (whole == MAP_FAILED) {
 			return false;
 		}
 		const bool moved = TimedMremap(whole + inner, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, dst) == dst;
-		if (inner != 0) {
-			TimedMunmap(whole, inner);
-		}
-		if (inner + len < bo_size) {
-			TimedMunmap(whole + inner + len, bo_size - inner - len);
-		}
+		TimedMunmap(whole, inner);
 		if (!moved) {
 			TimedMunmap(whole + inner, len);
 		}
@@ -2740,7 +2717,7 @@ private:
 
 	// Forgets views in [vaddr, vaddr + size), keeping the parts of straddling views outside it.
 	void EraseViewsUnlocked(uint64_t vaddr, uint64_t size) {
-		EraseMappingIndexUnlocked(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
+		m_mapping_index.Erase(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
 		const uint64_t                            end = vaddr + size;
 		std::vector<std::pair<uint64_t, View>>    keep;
 		auto                                      it = m_views.upper_bound(vaddr);
@@ -2770,7 +2747,7 @@ private:
 	}
 
 	// The host mappings (/proc/self/maps) at one moment, sorted, for asking about many ranges: a
-	// title maps guest memory in many pieces (My First Gran Turismo: 17,000 mappings), and reading the
+	// title maps guest memory in many pieces (17,000 mappings), and reading the
 	// file once per guest view made promoting a block take a second or more.
 	class HostMaps {
 	public:
@@ -2781,7 +2758,7 @@ private:
 			}
 			// Read straight into the string: this runs on guest threads too, whose stacks are guest memory
 			// and small. A 64 KiB buffer here ran past a job thread's stack and wrote the maps text over the
-			// title's memory (Demon's Souls: __stack_chk_fail, pointers holding "7fd5c..." text).
+			// title's memory (__stack_chk_fail, pointers holding "7fd5c..." text).
 			std::string text;
 			for (;;) {
 				const size_t used = text.size();
@@ -2969,9 +2946,9 @@ private:
 	// True when `bytes` more of resident memory still leave MapReserve() of MemAvailable plus SwapFree. On the PS5 a game's
 	// memory is its own and always resident; here the system shares the RAM, and its own pages (Steam's helpers,
 	// gamescope, the desktop) can go to swap where the game's cannot, so free swap counts as room: a game falls back to
-	// per-reference residency (the translator's per-draw references, for the rest of the game) only when RAM and swap
-	// together run out, or when amdgpu refuses the buffer (the GTT limit). With MemAvailable alone, Demon's Souls stopped
-	// at 12320 of 12688 MiB on 3.11 and ran on references, 28% of its frames over 20 ms while moving.
+	// per-reference residency (the forwarder's per-draw references, for the rest of the game) only when RAM and swap
+	// together run out, or when amdgpu refuses the buffer (the GTT limit). With MemAvailable alone, a title stopped
+	// at 12320 of 12688 MiB and ran on references, 28% of its frames over 20 ms while moving.
 	static bool MapBudgetAllows(uint64_t bytes) {
 		FILE* f = std::fopen("/proc/meminfo", "re");
 		if (f == nullptr) {
@@ -3410,7 +3387,7 @@ private:
 			if (it->second.end > vaddr) {
 				// CloseExternal frees the entire old buffer, including any surviving tails.
 				// Invalidate it before that operation; publish re-registered tails with the caller.
-				EraseMappingIndexUnlocked(GpuMappingIndex::Kind::External, it->first, it->second.end);
+				m_mapping_index.Erase(GpuMappingIndex::Kind::External, it->first, it->second.end);
 				overlapping.emplace_back(it->first, it->second);
 				it = m_external.erase(it);
 				m_handles_gen.fetch_add(1, std::memory_order_release);
@@ -3478,6 +3455,8 @@ private:
 	int                           m_drm_fd = -1;
 	uint32_t                      m_va_syncobj = 0;       // GEM_VA update fences (InitVaTimeline), 0 without
 	mutable uint64_t              m_va_point   = 0;       // the last VaOp's timeline point
+	mutable std::atomic<uint64_t> m_va_landed {0};        // the updates up to this point are done (WaitVaUpdates)
+	mutable std::atomic<uint64_t> m_va_stale_point {0};   // the last deferred view over PRT: MarkVaStale once it landed
 	mutable std::atomic<uint64_t> m_va_waits {0};         // WaitVaUpdates calls
 	mutable std::atomic<uint32_t> m_va_slow {0};          // slow or failed ones logged
 	struct VaRecent {
@@ -3524,11 +3503,8 @@ private:
 	// For each block, the guest VAs of the views that map some of its bytes (IndexViewUnlocked), so promoting a
 	// block visits its own views, not all of them: a title maps tens of thousands of views.
 	std::vector<std::vector<uint64_t>> m_block_views;
-	std::map<uint64_t, uint64_t>  m_coherent;         // backing ranges of coherent memory types: start -> end
-	mutable GpuMappingIndex       m_mapping_index;    // read-only queries never acquire m_lock
-	mutable PendingMap            m_pending_direct;   // BindView ranges awaiting WaitVaUpdates
-	mutable PendingMap            m_pending_external; // BindExternal ranges awaiting WaitVaUpdates
-	mutable std::atomic<bool>     m_has_pending_index {false};
+	std::map<uint64_t, uint64_t>  m_coherent;  // backing ranges of coherent memory types: start -> end
+	GpuMappingIndex              m_mapping_index; // read-only queries never acquire m_lock
 	Bo                            m_dummy;     // GPU target of every non-resident block
 	uint8_t*                      m_dummy_cpu = nullptr;
 	static inline std::atomic<uint32_t> s_promoting {0}; // blocks being moved right now
@@ -3548,6 +3524,13 @@ private:
 	std::atomic<bool>             m_map_overflow {false}; // a block with GPU access stayed out of map-time residency
 	std::atomic<bool>             m_alloc_failed {false}; // PromoteBackingAtAlloc ran out of RAM: not the PS5 mode
 	std::map<uint64_t, Carve>     m_carves;             // backing start -> display buffer carve; disjoint (CarveGuestRange)
+	struct DmabufKnown {
+		uint64_t                 start; // in the backing
+		uint64_t                 size;
+		std::vector<DmabufPiece> pieces;
+	};
+	mutable std::mutex               m_dmabuf_known_mutex; // after m_lock; short, never across a GPU operation
+	mutable std::vector<DmabufKnown> m_dmabuf_known;       // DmabufPieces' last answers, written under m_lock
 	uint64_t                      m_carved_bytes = 0;   // their sizes summed (CarveBudget)
 	mutable std::mutex            m_lock;     // guards blocks, views, m_external, the carves and the dummy
 };
