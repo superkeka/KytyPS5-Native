@@ -1857,7 +1857,7 @@ void FlipQueue::SignalDoneLocked() {
 // where the check runs after the frame's GPU work, or behind it) cannot hold the wait forever. That
 // holds for the buffer on screen too: when a later flip has already shown it (the check ran late,
 // after the frame's own flip), the PS5's GPU passed the wait before that flip existed. Holding it
-// until the next vblank instead made each frame miss one, and My First GT stayed at 30 fps.
+// until the next vblank instead made each frame miss one, and a 60 fps title stayed at 30.
 //
 // An EOP flip reserved when its command buffer was written (SubmitEopFlip, libSceAgc's SetFlip)
 // counts by the GPU order of its release instead: on the PS5 the wait reads the buffer's label at its
@@ -2516,7 +2516,7 @@ void FlipQueue::OnDirectIdle(uint64_t token) {
 		hold = DisplayHold {};
 		MaybeClearLabelLocked(*cfg, index, 0);
 	}
-	// A GPU thread parked in a wait for this buffer (WaitFlipDone) checks again.
+	// A GPU thread parked in a wait for this buffer (WaitSafeForRendering) checks again.
 	SignalDoneLocked();
 }
 

@@ -237,16 +237,43 @@ void RenderContext::DeleteInterruptEq(LibKernel::EventQueue::KernelEqueue eq, in
 	m_interrupt_eqs.erase(it);
 }
 
-// Every guest end-of-pipe interrupt, from Kyty's command processor or the native tracker, passes the
-// PS5 kernel's dispatch here first. A context with bit 27 set belongs to the kernel: an EOP flip's
-// (sceVideoOutSubmitEopFlip) submits that flip, and any other kernel-internal one is not the title's
-// either. Only the rest reach the title's event queues.
+// Every guest end-of-pipe interrupt, from Kyty's command processor or the native tracker, is sorted
+// here first. A context with bit 27 set is the system's, by its category in
+// bits 20-26: 0 is an EOP flip's (sceVideoOutSubmitEopFlip), which submits that flip; 2 goes to the
+// title as event 0x87 + (context & 0xfffff) when that is below 3; the others are the system's own.
+// Only the rest reach the title's event queues under their own id.
+// The data of a GPU event as a title gets it: the interrupt context in bits 16 and up, 0xff for
+// the class and VMID, then the ring the interrupt came from (queue | pipe << 3 | me << 5). The graphics
+// ring is ME 0 (queue 1 for a context with bits 28-30 set); a compute queue 0x20..0x57 is one hardware queue of ME 1
+// and 2 in order.
+static uint64_t InterruptEventData(int event_id, uint32_t context_id) {
+	uint32_t ring = 0;
+	if (event_id >= 0x20 && event_id < 0x58) {
+		const auto i    = static_cast<uint32_t>(event_id - 0x20);
+		const uint32_t me    = 1u + i / 32u;
+		const uint32_t pipe  = (i % 32u) / 8u;
+		const uint32_t queue = i % 8u;
+		ring                 = queue | (pipe << 3u) | (me << 5u);
+	} else if ((context_id & 0x70000000u) != 0) {
+		ring = 1;
+	}
+	return (static_cast<uint64_t>(context_id & 0x0fffffffu) << 16u) | 0xff00u | ring;
+}
+
 void RenderContext::TriggerInterrupt(int event_id, uint32_t context_id) {
+	const int ring_event = event_id; // the ring the interrupt came from, for the event's data
 	if ((context_id & 0x08000000u) != 0) {
-		if (m_video_out != nullptr && m_gpu != nullptr) {
-			(void)m_video_out->EopFlip(context_id);
+		const uint32_t category = (context_id >> 20u) & 0x7fu;
+		if (category == 0) {
+			if (m_video_out != nullptr && m_gpu != nullptr) {
+				(void)m_video_out->EopFlip(context_id);
+			}
+			return;
 		}
-		return;
+		if (category != 2 || (context_id & 0xfffffu) >= 3) {
+			return;
+		}
+		event_id = static_cast<int>(0x87u + (context_id & 0xfffffu));
 	}
 
 	std::vector<InterruptEqRegistration> registrations;
@@ -263,7 +290,7 @@ void RenderContext::TriggerInterrupt(int event_id, uint32_t context_id) {
 		const auto result = LibKernel::EventQueue::KernelTriggerEvent(
 		    registration.eq, static_cast<uintptr_t>(registration.event_id),
 		    LibKernel::EventQueue::KERNEL_EVFILT_GRAPHICS,
-		    reinterpret_cast<void*>(static_cast<uintptr_t>(context_id)));
+		    reinterpret_cast<void*>(static_cast<uintptr_t>(InterruptEventData(ring_event, context_id))));
 		if (result == LibKernel::KERNEL_ERROR_EBADF || result == LibKernel::KERNEL_ERROR_ENOENT) {
 			DeleteInterruptEq(registration.eq, registration.event_id);
 			continue;

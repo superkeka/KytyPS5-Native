@@ -5,7 +5,7 @@
 #include "graphics/native_gpu/nativeKfd.h"
 #include "graphics/native_gpu/nativePm4.h"
 
-// Submits a translated IB to the amdgpu gfx ring for the BC-250 native backend, on the same DRM
+// Submits a forwarded IB to the amdgpu gfx ring for the BC-250 native backend, on the same DRM
 // file whose GPU VM holds the guest memory bindings (GemBacking::DrmFd()). Only real Linux with the
 // amdgpu uAPI has it; elsewhere this header is empty and the shadow hook compiles to a no-op.
 
@@ -52,17 +52,17 @@ public:
 	// 0x800000000000, so this sits clear of both).
 	static constexpr uint64_t kIbVa      = 0x400000000000ull;
 	// 128 slots of ~512 KiB in async mode: a KFD queue waiting on a label keeps the slots of its IBs, and
-	// a title with many compute queues (My First Gran Turismo has a dozen) must not leave the next gfx
+	// a title with many compute queues (some have a dozen) must not leave the next gfx
 	// IB, the one that writes that label, without a slot. Longer IBs take several slots.
 	static constexpr uint64_t kIbSize    = 64ull * 1024 * 1024;
 	static constexpr uint32_t kSlots     = 128;
 	// The last bytes of the IB buffer are a scratch area the IB itself may write into (pipeline
 	// statistics samples); IBs must stay below it.
-	// 4 KiB of scratch slots, then five 32 KiB rings of GPU clock pairs (Pm4Translator::SetGpuTimes): the gfx ring's
+	// 4 KiB of scratch slots, then five 32 KiB rings of GPU clock pairs (Pm4Forwarder::SetGpuTimes): the gfx ring's
 	// buffers, waits and what follows its waits, the ACBs' buffers and waits.
 	static constexpr uint64_t kScratchSize = 4096 + 163840;
 	static constexpr uint64_t kSlotSize    = ((kIbSize - kScratchSize) / kSlots) & ~0xfffull;
-	// CP register shadowing's buffer S (Pm4Translator::SetCpShadow) in the gap between the last slot and the
+	// CP register shadowing's buffer S (Pm4Forwarder::SetCpShadow) in the gap between the last slot and the
 	// scratch area: the IB buffer is uncached for the GPU, CPU-mapped and in every CS's BO list, and no write of
 	// a 16-bit register offset of any class leaves it (kCpShadowBytes), followed by 4 KiB kept for a pushed
 	// context. Sync mode's IBs stay below it too.
@@ -113,11 +113,12 @@ public:
 			return nullptr;
 		}
 		self->CreateCpShadowVram();
+		self->CreateFlushVm();
 		self->QueryComputeRings();
 		// Every job gets the GDS the PS5 kernel gives a title's VMID, 48 KiB from base 0, with no GWS or OA, in
 		// every mode (primary mode has had it since 26.10): GDS data in RELEASE_MEM, DMA_DATA to or from GDS and
 		// shaders that use GDS then run natively. With the whole GDS, GWS and OA partitions in every submission
-		// (so amdgpu reprograms them for each job) the BC-250 hung within ~30 s in Dead Cells and ASTRO BOT alike,
+		// (so amdgpu reprograms them for each job) the BC-250 hung within ~30 s in any title,
 		// even when no packet or shader used GDS; those partitions were what hung. KYTY_NATIVE_GPU_GDS=0 gives no
 		// partition (such packets and shaders stay on Kyty), =1 the whole partitions, "gds=<bytes>,gws=<n>,oa=<n>"
 		// chosen sizes (0 or absent: none of that resource).
@@ -132,6 +133,8 @@ public:
 	}
 
 	~NativeSubmitter() {
+		// Every queue off before any of their buffers goes (DestroyKfdQueues flushes the KFD TLBs in between).
+		DestroyKfdQueues();
 		delete m_kfd_relay;
 		m_kfd_relay = nullptr;
 		for (KfdQueue*& q: m_kfd_queue) {
@@ -143,6 +146,9 @@ public:
 			std::memset(&c, 0, sizeof(c));
 			c.handle = h;
 			Ioctl(m_drm_fd, DRM_IOCTL_GEM_CLOSE, &c);
+		}
+		if (m_flush_fd >= 0) {
+			::close(m_flush_fd);
 		}
 		if (m_shadow_va != 0) {
 			struct drm_amdgpu_gem_va v;
@@ -186,7 +192,7 @@ public:
 	}
 
 	[[nodiscard]] uint64_t ScratchVa() const { return m_ib_va + kIbSize - kScratchSize; }
-	// The display copy's code and descriptors (Pm4Translator::SetDisplayCopies): the 4 KiB right below the scratch
+	// The display copy's code and descriptors (Pm4Forwarder::SetDisplayCopies): the 4 KiB right below the scratch
 	// area, in what S leaves of the gap. Like the rest of the IB buffer it is CPU-mapped, executable for the GPU and
 	// in every CS's BO list.
 	static constexpr uint64_t kDisplayCopySize = 4096;
@@ -210,10 +216,16 @@ public:
 			to[i] = ib[i];
 		}
 		__sync_synchronize();
+		return RunComputeIb(DisplayCopyVa() + kDisplayCopyIbOffset, static_cast<uint32_t>(ib.size()), bo_handles, timeout_sec);
+	}
+
+	// A small job of Kyty's own on compute ring 0 of amdgpu's, with every buffer in `bo_handles`, waited for at most
+	// `timeout_sec`. amdgpu's fence after it writes the caches back. True when it ran.
+	bool RunComputeIb(uint64_t ib_va, uint32_t ib_dw, const std::vector<uint32_t>& bo_handles, double timeout_sec) {
 		drm_amdgpu_cs_chunk_ib info;
 		std::memset(&info, 0, sizeof(info));
-		info.va_start    = DisplayCopyVa() + kDisplayCopyIbOffset;
-		info.ib_bytes    = static_cast<uint32_t>(ib.size() * 4u);
+		info.va_start    = ib_va;
+		info.ib_bytes    = ib_dw * 4u;
 		info.ip_type     = AMDGPU_HW_IP_COMPUTE;
 		info.ip_instance = 0;
 		info.ring        = 0;
@@ -306,7 +318,7 @@ public:
 	[[nodiscard]] uint32_t GfxRingMask() const { return m_gfx_rings; }
 	[[nodiscard]] uint32_t GdsSize() const { return m_gds_size; }
 	// Each gfx IB starts with amdgpu's cache invalidate (AMDGPU_IB_FLAG_EMIT_MEM_SYNC): IBs that call
-	// into guest command buffers the CPU has rewritten (Pm4Translator::SetDirectRuns).
+	// into guest command buffers the CPU has rewritten (Pm4Forwarder::SetDirectRuns).
 	void SetGfxMemSync(bool on) { m_gfx_mem_sync = on; }
 	// How many KFD queues EnableKfdQueues can give (ring indexes 0 .. this - 1).
 	static constexpr uint32_t MaxKfdQueues() { return kMaxKfdQueues; }
@@ -364,7 +376,7 @@ public:
 		m_kfd_rings = rings & ((1u << kMaxKfdQueues) - 1u);
 		// Every queue is created now, before any work. Creating one later makes the firmware scheduler
 		// preempt the running queues to rebuild its runlist, and one busy with a title's work did not
-		// preempt on the BC-250 (My First Gran Turismo's eleventh queue: "Queue preemption failed", and
+		// preempt on the BC-250 (a title's eleventh queue: "Queue preemption failed", and
 		// every queue stopped). The PS5 kernel too sets a title's queues up once.
 		// KYTY_NATIVE_GPU_KFD_QUEUE_COUNT (default 16) of them; more guest queues than that share.
 		uint32_t count = 16;
@@ -559,7 +571,7 @@ public:
 		// what the frame takes when the GPU is fed at the title's pace and nothing else differs.
 		uint32_t           paced  = 0;
 		// And more after those, each submission going out as soon as the title had made its content runnable, as long
-		// after the first's as then: the title's pace without the time the translation takes.
+		// after the first's as then: the title's pace without the time the forwarding takes.
 		uint32_t           ready  = 0;
 		// A gfx job that puts the frame's labels back before every pass, a compute job that stores values their waits
 		// take when a pass does not end, and a gfx job that leaves them as the title's own run of the frame had (0 bytes:
@@ -636,35 +648,25 @@ public:
 	// Called before Submit blocks on a slot still in use (Shadow ends an open stream there).
 	void SetBeforeBlockingWait(std::function<void()> f) { m_before_block = std::move(f); }
 
-	// A stop (Shadow::StopGpu): destroys every KFD queue, the relay included, so the title's compute work
-	// stops where it stands, as the PS5 kernel stops a title's queues. Returns how many KFD destroyed.
-	// Makes GL2 drop its lines, from a job on a compute ring of amdgpu's: a wait polling cached memory keeps reading the line
-	// it holds, so a CPU store reaches it only after this. No fence is waited for. `offset` is where in the scratch area the
-	// caller keeps 8 dwords, 32-byte aligned, for the IB.
-	bool InvalidateGl2(uint32_t offset) {
-		static constexpr std::array<uint32_t, 8> kIb = {(3u << 30u) | (6u << 16u) | (0x58u << 8u) | 2u, // ACQUIRE_MEM, compute
-		                                                0u,
-		                                                0xffffffffu,
-		                                                0xffffffu,
-		                                                0u,
-		                                                0u,
-		                                                0xau,
-		                                                0x8000u | 0x4000u | 0x200u | 0x100u}; // GL2_WB, GL2_INV, GL1_INV, GLV_INV
-		volatile uint8_t* to = ScratchCpu() + offset;
-		for (size_t i = 0; i < kIb.size(); i++) {
-			reinterpret_cast<volatile uint32_t*>(to)[i] = kIb[i];
+	// Writes GL2 back and drops its lines, from a job on a compute ring of amdgpu's, waited for at most `timeout_sec` (0: not
+	// waited for): a wait polling cached memory keeps reading the line it holds, so a CPU store reaches it only after this.
+	// The job runs in a VM of its own (CreateFlushVm). In the title's it would share the VMID reserved for the gfx ring:
+	// after any change to the page tables amdgpu holds the next job on that VMID until every job running on it is done, the
+	// gfx job stuck in the very wait this is for among them.
+	bool InvalidateGl2(double timeout_sec = 0.0) {
+		if (m_flush_fd < 0) {
+			return false;
 		}
-		__sync_synchronize();
 		drm_amdgpu_cs_chunk_ib info;
 		std::memset(&info, 0, sizeof(info));
-		info.va_start    = ScratchVa() + offset;
-		info.ib_bytes    = static_cast<uint32_t>(kIb.size() * 4u);
+		info.va_start    = kIbVa;
+		info.ib_bytes    = 8 * 4u;
 		info.ip_type     = AMDGPU_HW_IP_COMPUTE;
 		info.ip_instance = 0;
 		info.ring        = 0;
 		drm_amdgpu_bo_list_entry entry;
 		std::memset(&entry, 0, sizeof(entry));
-		entry.bo_handle = m_ib_handle;
+		entry.bo_handle = m_flush_handle;
 		struct drm_amdgpu_bo_list_in list;
 		std::memset(&list, 0, sizeof(list));
 		list.operation    = ~0u;
@@ -683,18 +685,45 @@ public:
 		const std::array<uint64_t, 2> chunk_ptrs = {reinterpret_cast<uintptr_t>(&chunks[0]), reinterpret_cast<uintptr_t>(&chunks[1])};
 		union drm_amdgpu_cs cs;
 		std::memset(&cs, 0, sizeof(cs));
-		cs.in.ctx_id     = m_ctx;
+		cs.in.ctx_id     = m_flush_ctx;
 		cs.in.num_chunks = 2;
 		cs.in.chunks     = reinterpret_cast<uintptr_t>(chunk_ptrs.data());
-		return Ioctl(m_drm_fd, DRM_IOCTL_AMDGPU_CS, &cs) == 0;
+		if (Ioctl(m_flush_fd, DRM_IOCTL_AMDGPU_CS, &cs) != 0) {
+			return false;
+		}
+		if (timeout_sec <= 0.0) {
+			return true;
+		}
+		union drm_amdgpu_wait_cs w;
+		std::memset(&w, 0, sizeof(w));
+		struct timespec ts;
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		w.in.handle  = cs.out.handle;
+		w.in.timeout = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec) +
+		               static_cast<uint64_t>(timeout_sec * 1e9);
+		w.in.ip_type = AMDGPU_HW_IP_COMPUTE;
+		w.in.ring    = 0;
+		w.in.ctx_id  = m_flush_ctx;
+		return Ioctl(m_flush_fd, DRM_IOCTL_AMDGPU_WAIT_CS, &w) == 0 && w.out.status == 0;
 	}
 
+	// Compute jobs may hold guest IB stand-ins (kGuestIbTag): Submit cuts a KFD queue's job at them.
+	void SetGuestIbs(bool on) { m_guest_ibs = on; }
+
+	// A stop (Shadow::StopGpu): destroys every KFD queue, the relay included, so the title's compute work
+	// stops where it stands. Returns how many KFD destroyed.
+	// Stops every queue (their buffers stay), then invalidates the KFD VMIDs' TLBs. KFD reuses a VMID for the next
+	// process without a flush when that process's VM is fresh, so translations of our rings, pointers and IBs left
+	// behind would let a queue of that process fetch and write through pages freed since.
 	uint32_t DestroyKfdQueues() {
 		uint32_t n = 0;
 		for (KfdQueue* q: m_kfd_queue) {
 			n += q != nullptr && q->Stop() ? 1u : 0u;
 		}
 		n += m_kfd_relay != nullptr && m_kfd_relay->Stop() ? 1u : 0u;
+		if (n != 0 && m_kfd_tlb_flush && !m_kfd_tlb_flush()) {
+			std::fprintf(stderr, "NativeSubmitter: KFD TLB flush after the queues stopped FAILED\n");
+		}
 		return n;
 	}
 	// True once every CS submission (not a KFD queue's) has completed, waiting up to `timeout_sec` each. A job amdgpu
@@ -707,7 +736,7 @@ public:
 		}
 		return true;
 	}
-	// The exit guard (Pm4Translator::SetExitGuard) each part of a gfx IB too long for one slot starts
+	// The exit guard (Pm4Forwarder::SetExitGuard) each part of a gfx IB too long for one slot starts
 	// with after the first: a part begins where the CP returns to the ring, past the guard it left at.
 	void SetGfxPartGuard(uint64_t abort_va, uint64_t stub_va) {
 		m_part_guard = {(3u << 30u) | (3u << 16u) | (0x22u << 8u), static_cast<uint32_t>(abort_va), static_cast<uint32_t>(abort_va >> 32u), 0u, 4u,
@@ -760,6 +789,15 @@ public:
 		// the CP does with the one buffer (an INDIRECT_BUFFER packet holds at most 2^20 dwords, so a
 		// long IB could not be one anyway).
 		EnsureKfdQueue(target);
+		// A compute job with stretches of guest memory in it (kGuestIbTag): cut there, each stretch an IB of the queue's ring.
+		if (m_guest_ibs && m_async) {
+			if (KfdQueue* q = Queue(target); q != nullptr) {
+				std::vector<IbRun> runs;
+				if (CutAtGuestIbs(ib, &runs)) {
+					return SubmitKfdRuns(q, ib, runs, timeout_sec, target);
+				}
+			}
+		}
 		// Every gfx job ends with CP register shadowing off (kCpShadowOff), or chains on to a part that does.
 		if (target.ip_type == AMDGPU_HW_IP_GFX && !CpShadowTailOk(ib)) {
 			if (m_tail_refused++ < 4) {
@@ -826,37 +864,18 @@ public:
 			             Queue(target) != nullptr && m_async ? "KFD queue" : "CS");
 		}
 		if (KfdQueue* q = Queue(target); q != nullptr && m_async) {
-			// The VM changed since the last KFD submission: its queues could still translate the old
-			// mappings, and a wave fetching a shader through them runs garbage (ASTRO BOT: an illegal
+			// The VM changed since the last KFD submission: its queues could still forward the old
+			// mappings, and a wave fetching a shader through them runs garbage (an illegal
 			// instruction, and KFD's trap handler halts the wave for good). SetKfdTlbFlush's flush (the
 			// kyty-lodhw helper writes the invalidation, as the PS5 kernel does) is on unless
 			// KYTY_NATIVE_GPU_KFD_TLB_FLUSH=0. Without it, GemBacking::FlushKfdTlb only with =1: a KFD
 			// ioctl waits for every fence of the VM, a CS job waiting on the GPU for this very
 			// submission among them, and under HWS it rebuilds the runlist, which preempts every KFD
 			// queue, and a busy one did not preempt on the BC-250.
-			static const int flush_env = [] {
-				const char* v = std::getenv("KYTY_NATIVE_GPU_KFD_TLB_FLUSH");
-				return v == nullptr || v[0] == '\0' ? -1 : (v[0] == '1' ? 1 : 0);
-			}();
-			const bool flush = flush_env == 1 || (flush_env == -1 && m_kfd_tlb_flush);
-			if (const uint64_t changes = m_gem->VaChanges(); flush && changes != m_kfd_va_changes) {
-				const double tf = NowSec();
-				const bool   ok = m_kfd_tlb_flush ? m_kfd_tlb_flush() : m_gem->FlushKfdTlb();
-				m_kfd_va_changes = changes;
-				if (ok) {
-					m_kfd_flushed_changes = changes;
-					m_gem->ReleaseRetired(changes);
-				}
-				if (m_kfd_tlb_flushes++ < 8 || !ok) {
-					std::fprintf(stderr, "NativeSubmitter: KFD TLB flush after GEM_VA changes %s, %.1f ms\n", ok ? "done" : "FAILED",
-					             (NowSec() - tf) * 1e3);
-				}
-			} else if (flush && m_gem->HasRetired() && m_kfd_flushed_changes != 0) {
-				m_gem->ReleaseRetired(m_kfd_flushed_changes);
-			}
+			KfdFlushAfterVaChanges();
 			const double t0 = NowSec();
 			uint64_t     seq = 0;
-			// A part per slot, one IB each, under one sequence (GT7's ACBs while it loads reach past a slot).
+			// A part per slot, one IB each, under one sequence (ACBs sent while a title loads reach past a slot).
 			std::vector<std::pair<uint64_t, uint32_t>> ibs;
 			for (size_t k = 0; k < parts.size(); k++) {
 				ibs.emplace_back(m_ib_kfd_va + slots[k] * kSlotSize, static_cast<uint32_t>(parts[k].second));
@@ -918,7 +937,8 @@ public:
 			info.ip_type     = target.ip_type;
 			info.ip_instance = 0;
 			info.ring        = target.ring;
-			if (m_gfx_mem_sync && target.ip_type == AMDGPU_HW_IP_GFX) {
+			// The job's cache invalidate, once in front of it: the parts after the first carry on in the same job.
+			if (m_gfx_mem_sync && target.ip_type == AMDGPU_HW_IP_GFX && k == 0) {
 				info.flags |= kIbFlagEmitMemSync;
 			}
 			std::memset(&chunks[k], 0, sizeof(chunks[k]));
@@ -1230,6 +1250,72 @@ private:
 		return Ioctl(m_drm_fd, DRM_IOCTL_AMDGPU_GEM_VA, &v);
 	}
 
+	// InvalidateGl2's VM: the render node opened once more, with a context and one page holding the IB, written once.
+	void CreateFlushVm() {
+		constexpr uint64_t                       kBytes = 4096;
+		static constexpr std::array<uint32_t, 8> kIb    = {(3u << 30u) | (6u << 16u) | (0x58u << 8u) | 2u, // ACQUIRE_MEM, compute
+		                                                   0u,
+		                                                   0xffffffffu,
+		                                                   0xffffffu,
+		                                                   0u,
+		                                                   0u,
+		                                                   0xau,
+		                                                   0x8000u | 0x4000u | 0x200u | 0x100u}; // GL2_WB, GL2_INV, GL1_INV, GLV_INV
+		const std::string self = "/proc/self/fd/" + std::to_string(m_drm_fd); // opened anew: a DRM file and a VM of its own
+		const int         fd   = ::open(self.c_str(), O_RDWR | O_CLOEXEC);
+		auto              fail = [fd](const char* what) {
+			std::fprintf(stderr, "NativeSubmitter: no VM for the GL2 flushes: %s: %s\n", what, std::strerror(errno));
+			if (fd >= 0) {
+				::close(fd);
+			}
+		};
+		if (fd < 0) {
+			return fail("open");
+		}
+		union drm_amdgpu_ctx ctx;
+		std::memset(&ctx, 0, sizeof(ctx));
+		ctx.in.op = AMDGPU_CTX_OP_ALLOC_CTX;
+		if (Ioctl(fd, DRM_IOCTL_AMDGPU_CTX, &ctx) != 0) {
+			return fail("context");
+		}
+		union drm_amdgpu_gem_create c;
+		std::memset(&c, 0, sizeof(c));
+		c.in.bo_size      = kBytes;
+		c.in.alignment    = kBytes;
+		c.in.domains      = AMDGPU_GEM_DOMAIN_GTT;
+		c.in.domain_flags = AMDGPU_GEM_CREATE_CPU_GTT_USWC | AMDGPU_GEM_CREATE_UNCACHED;
+		if (Ioctl(fd, DRM_IOCTL_AMDGPU_GEM_CREATE, &c) != 0) {
+			return fail("buffer");
+		}
+		const uint32_t           handle = c.out.handle;
+		union drm_amdgpu_gem_mmap m;
+		std::memset(&m, 0, sizeof(m));
+		m.in.handle = handle;
+		if (Ioctl(fd, DRM_IOCTL_AMDGPU_GEM_MMAP, &m) != 0) {
+			return fail("buffer offset");
+		}
+		void* p = ::mmap(nullptr, kBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, static_cast<off_t>(m.out.addr_ptr));
+		if (p == MAP_FAILED) {
+			return fail("mmap");
+		}
+		std::memcpy(p, kIb.data(), sizeof(kIb));
+		__sync_synchronize();
+		::munmap(p, kBytes);
+		struct drm_amdgpu_gem_va v;
+		std::memset(&v, 0, sizeof(v));
+		v.handle     = handle;
+		v.operation  = AMDGPU_VA_OP_MAP;
+		v.flags      = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_EXECUTABLE;
+		v.va_address = kIbVa;
+		v.map_size   = kBytes;
+		if (Ioctl(fd, DRM_IOCTL_AMDGPU_GEM_VA, &v) != 0) {
+			return fail("map");
+		}
+		m_flush_fd     = fd; // closing it frees the context and the buffer
+		m_flush_ctx    = ctx.out.alloc.ctx_id;
+		m_flush_handle = handle;
+	}
+
 	void QueryComputeRings() {
 		struct drm_amdgpu_info_hw_ip ip;
 		std::memset(&ip, 0, sizeof(ip));
@@ -1262,14 +1348,14 @@ private:
 	}
 	// CP register shadowing's S in a buffer of its own (KYTY_NATIVE_GPU_CP_SHADOW_MEM). In the IB buffer S is
 	// system memory the GPU reads uncached, and the LOADs of each shadow preamble (~650 registers, about nine
-	// preambles a frame) read it through the fabric dword by dword: Demon's Souls in load mode took 4.8-6.7 ms a
+	// preambles a frame) read it through the fabric dword by dword: load mode took 4.8-6.7 ms a
 	// buffer instead of 3.0 without shadowing and missed 18-28% of its vsyncs instead of 3.6%, while record mode,
 	// which shadows every SET into S but LOADs nothing, cost nothing. The PS5's S, like all its GPU memory, is
 	// GDDR6 behind GL2. Always valid (no BO list entry), CPU-visible for the seed Kyty writes before the first job;
 	// the CPU's later reads of it (CpShadowCheck, dumps) may miss values still in GL2.
 	//
 	// KYTY_NATIVE_GPU_CP_SHADOW_MEM: gtt (default) a CPU-cached GTT buffer the GPU reaches through GL2, like the title's
-	// memory; vram; ib (S in the IB buffer, uncached). With the title's memory all resident Demon's Souls costs the same
+	// memory; vram; ib (S in the IB buffer, uncached). With the title's memory all resident a frame costs the same
 	// with each (GPU busy 13.2 ms a frame against 9.4 without shadowing): what shadowing costs now lies elsewhere. GTT
 	// because the BC-250's 512 MiB of VRAM fill up and TTM may move a VRAM buffer out; nothing moves a GTT one.
 	void CreateCpShadowVram() {
@@ -1363,7 +1449,7 @@ private:
 
 	// Allocates the whole GFX partition of GDS and its GWS and OA resources once. PS5 titles address
 	// GDS directly (counters, ordered append), so the native jobs need the same partition from offset
-	// 0. Optional: without it, packets that use GDS stay untranslated.
+	// 0. Optional: without it, packets that use GDS are not forwarded.
 	void CreateGds(const char* spec) {
 		struct drm_amdgpu_info_gds gds;
 		std::memset(&gds, 0, sizeof(gds));
@@ -1388,7 +1474,7 @@ private:
 			oa_size  = field("oa=", oa_size);
 		}
 		if (!queried || gds_size == 0) {
-			std::fprintf(stderr, "NativeSubmitter: no GDS config, GDS packets stay untranslated\n");
+			std::fprintf(stderr, "NativeSubmitter: no GDS config, GDS packets are not forwarded\n");
 			return;
 		}
 		const struct {
@@ -1437,6 +1523,9 @@ private:
 	uint32_t m_shadow_handle = 0;       // CreateCpShadowVram
 	void*    m_shadow_cpu    = nullptr;
 	uint64_t m_shadow_va     = 0;
+	int      m_flush_fd     = -1; // CreateFlushVm
+	uint32_t m_flush_ctx    = 0;
+	uint32_t m_flush_handle = 0;
 	GemBacking* m_gem           = nullptr;
 	int         m_ib_dmabuf     = -1; // CreateKfdIb
 	uint64_t    m_ib_kfd_va     = 0;
@@ -1448,6 +1537,8 @@ private:
 	uint64_t    m_kfd_va_changes = 0;                // GemBacking::VaChanges at the last KFD TLB flush
 	uint64_t    m_kfd_flushed_changes = 0;           // GemBacking::VaChanges at the last successful KFD TLB flush
 	uint32_t    m_kfd_tlb_flushes = 0;
+	uint32_t    m_kfd_guest_jobs  = 0;
+	bool        m_guest_ibs       = false; // SetGuestIbs
 	std::array<uint32_t, kMaxKfdQueues> m_kfd_priority = [] {
 		std::array<uint32_t, kMaxKfdQueues> a {};
 		a.fill(7);
@@ -1756,6 +1847,159 @@ private:
 	// own ring, so a compute ring parked on a WAIT_REG_MEM never holds up the submission that would
 	// release it (with shared round-robin slots, that is a deadlock). Only then the oldest overall.
 	// Slots in the `taken` mask are skipped (the other IBs of the same CS).
+	void KfdFlushAfterVaChanges() {
+		static const int flush_env = [] {
+			const char* v = std::getenv("KYTY_NATIVE_GPU_KFD_TLB_FLUSH");
+			return v == nullptr || v[0] == '\0' ? -1 : (v[0] == '1' ? 1 : 0);
+		}();
+		const bool flush = flush_env == 1 || (flush_env == -1 && m_kfd_tlb_flush);
+		if (const uint64_t changes = m_gem->VaChanges(); flush && changes != m_kfd_va_changes) {
+			const double tf = NowSec();
+			const bool   ok = m_kfd_tlb_flush ? m_kfd_tlb_flush() : m_gem->FlushKfdTlb();
+			m_kfd_va_changes = changes;
+			if (ok) {
+				m_kfd_flushed_changes = changes;
+				m_gem->ReleaseRetired(changes);
+			}
+			if (m_kfd_tlb_flushes++ < 8 || !ok) {
+				std::fprintf(stderr, "NativeSubmitter: KFD TLB flush after GEM_VA changes %s, %.1f ms\n", ok ? "done" : "FAILED",
+				             (NowSec() - tf) * 1e3);
+			}
+		} else if (flush && m_gem->HasRetired() && m_kfd_flushed_changes != 0) {
+			m_gem->ReleaseRetired(m_kfd_flushed_changes);
+		}
+	}
+
+	// A compute job cut at its guest IB stand-ins: dwords [at, at + len) of the job, or `len` dwords of guest memory at va.
+	struct IbRun {
+		bool     guest = false;
+		size_t   at    = 0;
+		uint32_t len   = 0;
+		uint64_t va    = 0;
+	};
+	// False when the job holds none. Runs of the job's own that hold only filler NOPs are left out.
+	static bool CutAtGuestIbs(std::span<const uint32_t> ib, std::vector<IbRun>* runs) {
+		size_t from = 0;
+		bool   any  = false;
+		auto   own  = [&](size_t to) {
+            for (size_t i = from; i < to; i++) {
+                if (ib[i] != 0xffff1000u) {
+                    runs->push_back({false, from, static_cast<uint32_t>(to - from), 0});
+                    break;
+                }
+            }
+		};
+		for (size_t dw = 0; dw < ib.size();) {
+			const uint32_t h = ib[dw];
+			uint64_t       va  = 0;
+			uint32_t       len = 0;
+			if (GuestIbAt(ib, dw, &va, &len)) {
+				own(dw);
+				runs->push_back({true, 0, len, va});
+				any  = true;
+				dw  += kGuestIbNopDw;
+				from = dw;
+				continue;
+			}
+			dw += (h >> 30u) == 3u && (h & 0x3fffff00u) != 0x3fff1000u ? ((h >> 16u) & 0x3fffu) + 2u : 1u;
+		}
+		if (any) {
+			own(ib.size());
+		}
+		return any;
+	}
+
+	// Submit's KFD path for a job cut at guest IBs: the job's own runs packed into slots (each IB 8-dword aligned and
+	// padded), the guest's IBs between them, all on the queue's ring in order under one sequence (several when there are
+	// more IBs than one submission holds; the slots wait for the last).
+	Result SubmitKfdRuns(KfdQueue* q, std::span<const uint32_t> ib, const std::vector<IbRun>& runs, double timeout_sec,
+	                     RingTarget target) {
+		Result                                     res;
+		constexpr size_t                           kSlotDw = kSlotSize / 4;
+		std::vector<std::pair<uint64_t, uint32_t>> ibs;
+		std::vector<uint32_t>                      used;
+		std::bitset<kSlots>                        taken;
+		uint32_t                                   slot = kSlots;
+		size_t                                     off  = 0;
+		auto take = [&]() {
+			slot = PickSlot(target, taken);
+			if (m_slot[slot].seq != 0) {
+				if (!WaitSeq(m_slot[slot].seq, 0.0, m_slot[slot].target) && m_before_block) {
+					m_before_block();
+				}
+				slot = WaitAnySlot(slot, taken, timeout_sec);
+				if (slot == kSlots) {
+					return false;
+				}
+				m_slot[slot].seq = 0;
+			}
+			taken.set(slot);
+			used.push_back(slot);
+			off = 0;
+			return true;
+		};
+		for (const IbRun& run: runs) {
+			if (run.guest) {
+				ibs.emplace_back(run.va, run.len);
+				continue;
+			}
+			const std::span<const uint32_t> own = ib.subspan(run.at, run.len);
+			std::vector<std::pair<size_t, size_t>> pieces;
+			if (own.size() + 8 <= kSlotDw) {
+				pieces.emplace_back(0, own.size());
+			} else {
+				pieces = SplitIbAtPackets(own, kSlotDw - 8);
+			}
+			if (pieces.empty()) {
+				res.err = -E2BIG;
+				return res;
+			}
+			for (const auto& [at, len]: pieces) {
+				const size_t padded = (len + 7u) & ~size_t {7};
+				if (slot == kSlots || off + padded > kSlotDw) {
+					if (used.size() == kSlots || !take()) {
+						res.timed_out = true;
+						return res;
+					}
+				}
+				auto* dst = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(m_ib_cpu) + slot * kSlotSize) + off;
+				std::memcpy(dst, own.data() + at, len * 4);
+				for (size_t i = len; i < padded; i++) {
+					dst[i] = 0xffff1000u;
+				}
+				ibs.emplace_back(m_ib_kfd_va + slot * kSlotSize + off * 4, static_cast<uint32_t>(padded));
+				off += padded;
+			}
+		}
+		__sync_synchronize();
+		KfdFlushAfterVaChanges();
+		const double     t0  = NowSec();
+		uint64_t         seq = 0;
+		constexpr size_t kIbsPerSubmit = 512; // well inside the ring with the ACQUIRE_MEM and the fence
+		for (size_t i = 0; i < ibs.size(); i += kIbsPerSubmit) {
+			const size_t n = std::min(kIbsPerSubmit, ibs.size() - i);
+			if (!q->Submit(std::span<const std::pair<uint64_t, uint32_t>>(ibs.data() + i, n), timeout_sec, &seq)) {
+				res.timed_out = true;
+				return res;
+			}
+		}
+		if (m_kfd_guest_jobs++ < 4) {
+			std::fprintf(stderr, "NativeSubmitter: %zu dwords to KFD queue %u as %zu IBs, guest memory among them (sequence %llu)\n",
+			             ib.size(), target.ring, ibs.size(), static_cast<unsigned long long>(seq));
+		}
+		for (const uint32_t s: used) {
+			m_slot[s].seq    = seq;
+			m_slot[s].target = target;
+			m_slot[s].order  = ++m_slot_order;
+		}
+		res.submitted  = true;
+		res.completed  = true;
+		res.seq        = seq;
+		res.cs_seconds = NowSec() - t0;
+		res.seconds    = res.cs_seconds;
+		return res;
+	}
+
 	uint32_t PickSlot(RingTarget target, const std::bitset<kSlots>& taken = {}) {
 		for (uint32_t step = 0; step < kSlots; step++) {
 			const uint32_t i = (m_pick_cursor + step) & (kSlots - 1u);

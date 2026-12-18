@@ -686,6 +686,7 @@ foreach(test_shader gpu_test_ms_depth gpu_test_ray_query)
 endforeach()
 
 add_kyty_full_emulator_test(agc_reset_table_cp_tests "${KYTY_TESTS_DIR}/AgcResetTableCpTests.cpp")
+add_kyty_full_emulator_test(agc_hle_words_tests "${KYTY_TESTS_DIR}/AgcHleWordsTests.cpp")
 
 add_kyty_full_emulator_test(virtual_memory_allocation_tests "${KYTY_TESTS_DIR}/VirtualMemoryAllocationTests.cpp")
 add_library(kyty_test_gtest STATIC EXCLUDE_FROM_ALL

@@ -22,6 +22,8 @@ public:
 	void UpdatePageWatchers(uint64_t vaddr, uint64_t size);
 	template <bool track, bool is_read = false>
 	void UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& mask);
+	// True when a page of the range has a watcher: a store through another mapping of it would go unnoticed.
+	[[nodiscard]] bool IsWatched(uint64_t vaddr, uint64_t size) const noexcept;
 
 private:
 	struct Impl;

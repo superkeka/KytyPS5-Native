@@ -77,26 +77,15 @@ static void InterruptEventResetFunc(LibKernel::EventQueue::KernelEqueueEvent* ev
 	event->event.data   = 0;
 }
 
+// The kernel registers a GPU event with EV_CLEAR: an interrupt not yet delivered is overwritten by the next one, which
+// brings its data.
 static void InterruptEventTriggerFunc(LibKernel::EventQueue::KernelEqueueEvent* event,
                                       void*                                     trigger_data) {
 	EXIT_IF(event == nullptr);
 
-	auto triggered_event = event->event;
-	triggered_event.fflags++;
-	triggered_event.data = reinterpret_cast<intptr_t>(trigger_data);
-	if (event->triggered) {
-		// Repeats coalesce: a trigger with the newest undelivered data bumps its count, or a
-		// guest that waits less often than the GPU interrupts would queue without bound.
-		auto& newest = event->pending_events.empty() ? event->event : event->pending_events.back();
-		if (newest.data == triggered_event.data) {
-			newest.fflags++;
-			return;
-		}
-		event->pending_events.push_back(triggered_event);
-	} else {
-		event->event     = triggered_event;
-		event->triggered = true;
-	}
+	event->event.fflags++;
+	event->event.data = reinterpret_cast<intptr_t>(trigger_data);
+	event->triggered  = true;
 }
 
 int AddEqEvent(RenderContext& renderer, LibKernel::EventQueue::KernelEqueue eq, int id,
@@ -105,6 +94,7 @@ int AddEqEvent(RenderContext& renderer, LibKernel::EventQueue::KernelEqueue eq, 
 	event.triggered           = false;
 	event.event.ident         = static_cast<uintptr_t>(id);
 	event.event.filter        = LibKernel::EventQueue::KERNEL_EVFILT_GRAPHICS;
+	event.event.flags         = 0x0001u | 0x0020u; // EV_ADD | EV_CLEAR
 	event.event.udata         = udata;
 	event.event.fflags        = 0;
 	event.event.data          = id;

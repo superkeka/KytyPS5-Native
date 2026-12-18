@@ -3004,7 +3004,7 @@ void TestNewShaderDecoderArchitecture() {
             d16_hi_write.src1.sdwa_sel == 5u,
         "DS decoder rejected the captured high-half D16 write");
 
-  // Captured from GTA V (PPSA04264) compute shader, pc 0x1598.
+  // Captured from a compute shader, pc 0x1598.
   const uint32_t d16_hi_byte_write_ds[] = {0xda800200u, 0x00001413u};
   Instruction d16_hi_byte_write;
   ShaderRecompiler::Decoder::DecodeInstruction(d16_hi_byte_write_ds, 0u,

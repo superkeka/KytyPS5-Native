@@ -34,7 +34,7 @@ struct ScanState {
 	ShaderScanReporter reporter {ScanLevel(), Xxh3};
 };
 
-// Never destroyed: the exit summary may run while another thread is still translating.
+// Never destroyed: the exit summary may run while another thread is still forwarding.
 ScanState& State() {
 	static ScanState* state = [] {
 		auto* s = new ScanState;

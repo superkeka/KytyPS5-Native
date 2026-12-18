@@ -27,7 +27,7 @@ namespace Libs::Graphics::NativeGpu {
 // A KFD user-mode compute queue: a PM4 ring of our own in the GPU VM of the GemBacking's render-node
 // file, submitted by writing its write pointer to a doorbell, with no CS ioctl. This is how the PS5
 // kernel gives a title its compute queues (a hardware queue per queue, rung directly), and what the
-// translator's asynchronous compute buffers run on with KYTY_NATIVE_GPU_KFD_QUEUES=1.
+// forwarder's asynchronous compute buffers run on with KYTY_NATIVE_GPU_KFD_QUEUES=1.
 //
 // Every IB the queue runs is followed by an end-of-pipe RELEASE_MEM of its sequence number to the
 // queue's fence dword, so a submission is done once Fence() has reached it. The IB itself, and all
@@ -42,7 +42,8 @@ public:
 	static constexpr uint32_t kRingBytes = 64 * 1024; // the ring's default size
 
 	// `va` is a private GPU VA range of at least 64 MiB for the queue's own buffers.
-	// `priority` is KFD's queue priority, 0-15 (the CP_HQD_QUEUE_PRIORITY the scheduler gives it).
+	// `priority` is KFD's queue priority, 0-15. The v10 MQD manager turns it into the pipe priority alone
+	// (CP_HQD_PIPE_PRIORITY: 0-6 low, 7-10 medium, 11-15 high); CP_HQD_QUEUE_PRIORITY stays 0.
 	// `ring_bytes`: the ring's size, a power of two from 4 KiB to 1 MiB.
 	// `flush_tlb` invalidates the KFD VMIDs' TLBs once the queue's buffers are mapped. The stock amdgpu
 	// without the firmware scheduler never does: a process gets VMID 8 again, and its queue's CP read
@@ -182,7 +183,7 @@ public:
 		// Before every IB, what amdgpu puts before every IB of a CS (gfx_v10_0_emit_mem_sync): an ACQUIRE_MEM
 		// that writes back and invalidates GL2, GLM, GL1, GLV, GLK and GLI. GL2 caches guest memory (GTT,
 		// MTYPE NC) and does not see the title's CPU stores, so without it a dispatch read descriptors the
-		// title had rewritten since (My First Gran Turismo: SQC faults at garbage addresses once tracker
+		// title had rewritten since (SQC faults at garbage addresses once tracker
 		// stores stopped invalidating GL2); on the PS5 memory shared with the GPU is coherent. Once per
 		// submitted ACB, not at every label. KYTY_NATIVE_GPU_KFD_IB_SYNC=0 leaves it out, =1 also ends the
 		// IB with amdgpu's fence form.
@@ -265,7 +266,7 @@ public:
 		Push(static_cast<uint32_t>(va >> 32u));
 		Push(ref);
 		Push(0xffffffffu);
-		Push(4u); // poll interval, as the translator's waits
+		Push(4u); // poll interval, as the forwarder's waits
 		Push(Pkt3(0x49, 7));
 		Push(0x28u | (5u << 8u) | (3u << 25u)); // bottom of pipe, as Submit's fence
 		Push((1u << 29u) | (2u << 24u));        // 32-bit data, INT_SEL 2

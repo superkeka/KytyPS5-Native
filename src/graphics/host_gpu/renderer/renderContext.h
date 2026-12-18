@@ -59,6 +59,8 @@ public:
 	// `discard_gpu_copies`: the guest bytes are authoritative (BC-250 native rendering), so cached
 	// GPU copies are dropped instead of being written back over them first.
 	[[nodiscard]] bool InvalidateMemory(uint64_t vaddr, uint64_t size, bool discard_gpu_copies = false);
+	// True when a cached copy of the range waits for the guest's next store, which it sees as a page fault.
+	[[nodiscard]] bool IsWatched(uint64_t vaddr, uint64_t size) const noexcept { return m_page_manager.IsWatched(vaddr, size); }
 	// Debug (BC-250 native shadow frame comparison): writes Kyty's GPU copy of the images in
 	// [vaddr, vaddr + size) back to guest memory and waits until it has landed.
 	uint32_t           DownloadMemoryForDebug(uint64_t vaddr, uint64_t size);
