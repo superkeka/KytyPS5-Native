@@ -23,6 +23,7 @@ import json
 import os
 import struct
 import sys
+import time
 import urllib.parse
 
 DECKY = os.environ.get("KYTYPS5_DECKY_URL", "http://127.0.0.1:1337")
@@ -177,7 +178,9 @@ class Decky:
             try:
                 token = (await http_get(host, port, "/auth/token")).strip()
                 self.ws = await WebSocket.connect(host, port, "/ws?" + urllib.parse.urlencode({"auth": token}))
-                self.next_id = 0
+                # Decky keeps the answer to an id until it hears it was received, over connections too: ids that
+                # were not used before, so that a connection lost half way does not answer for the next one.
+                self.next_id = time.time_ns() // 1000
                 return self
             except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError) as e:
                 last = e
@@ -188,22 +191,50 @@ class Decky:
         await self.ws.close()
 
     async def call(self, route, *args, timeout=30):
-        self.next_id += 1
-        call_id = self.next_id
-        await self.ws.send_json({"type": CALL, "id": call_id, "route": route, "args": list(args)})
+        result = (await self.call_each(route, [args], timeout))[0]
+        if isinstance(result, Exception):
+            raise result
+        return result
 
-        async def answer():
-            while True:
+    async def call_each(self, route, calls, timeout=30, done=None):
+        """One call of route per argument list, all at once: Decky runs each in a task of its own.
+
+        Returns the results in the order of calls, an exception where a call failed. done(index, result) is
+        called as each one ends.
+        """
+        waiting = {}
+        results = [None] * len(calls)
+
+        def finish(index, result):
+            results[index] = result
+            if done is not None:
+                done(index, result)
+
+        for index, args in enumerate(calls):
+            self.next_id += 1
+            waiting[self.next_id] = index
+            await self.ws.send_json({"type": CALL, "id": self.next_id, "route": route, "args": list(args)})
+
+        async def answers():
+            while waiting:
                 data = await self.ws.receive_json()
-                # Events Decky emits on its own (plugin loaded, disabled...) are not the answer.
-                if not isinstance(data, dict) or data.get("id") != call_id or data.get("type") not in (REPLY, DISCARD, ERROR):
+                # Events Decky emits on its own (plugin loaded, disabled...) are not an answer.
+                if not isinstance(data, dict) or data.get("id") not in waiting or \
+                        data.get("type") not in (REPLY, DISCARD, ERROR):
                     continue
+                index = waiting.pop(data["id"])
                 if data["type"] == ERROR:
-                    raise RuntimeError(data.get("error", {}).get("message") or data.get("error"))
-                await self.ws.send_json({"type": RECEIVED, "id": call_id})
-                return data.get("result")
+                    finish(index, RuntimeError((data.get("error") or {}).get("message") or data.get("error")))
+                else:
+                    finish(index, data.get("result"))
+                await self.ws.send_json({"type": RECEIVED, "id": data["id"]})
 
-        return await asyncio.wait_for(answer(), timeout)
+        try:
+            await asyncio.wait_for(answers(), timeout)
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError) as e:
+            for index in waiting.values():
+                finish(index, ConnectionError(str(e) or "Decky did not answer in time"))
+        return results
 
 
 async def list_plugins(decky):
@@ -233,20 +264,20 @@ async def disable():
     async with Decky() as decky:
         plugins = await list_plugins(decky)
         off = await off_now(decky, plugins)
+        names = [p["name"] for p in plugins if p["name"] not in off and p["name"] not in keep]
+        if not names:
+            return
+        # Written before the calls: a stop half done is still turned back on after the game.
         state = read_state()
-        for p in plugins:
-            name = p["name"]
-            if name in off or name in keep:
-                continue
-            # Written before the call: a stop half done is still turned back on after the game.
-            if name not in state:
-                state.append(name)
-                write_state(state)
-            try:
-                await decky.call("utilities/disable_plugin", name)
-                say(f"{name}: off")
-            except Exception as e:  # noqa: BLE001 - one plugin must not stop the others
-                say(f"{name}: could not turn off ({e})")
+        write_state(state + [n for n in names if n not in state])
+
+        def done(index, result):
+            failed = isinstance(result, Exception)
+            say(f"{names[index]}: " + (f"could not turn off ({result})" if failed else "off"))
+
+        # All at once: Decky gives a plugin that does not stop when asked 5 s before it kills it, and one by
+        # one those add up to half a minute of black screen before the game.
+        await decky.call_each("utilities/disable_plugin", [(n,) for n in names], done=done)
 
 
 async def sync_flags(decky):

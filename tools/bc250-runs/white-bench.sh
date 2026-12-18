@@ -20,7 +20,7 @@ def avg(pat):
     v = [float(m.group(1)) for l in lines for m in [re.search(pat, l)] if m]
     return (sum(v) / len(v), len(v)) if v else (float("nan"), 0)
 for name, pat in [("interval", r"per flip: interval ([0-9.]+) ms"), ("GPU busy", r"GPU busy ([0-9.]+) ms"),
-                  ("translate", r"translate ([0-9.]+) ms"), ("queued", r"queued ([0-9.]+) ms"),
+                  ("forward", r"forward ([0-9.]+) ms"), ("queued", r"queued ([0-9.]+) ms"),
                   ("kdwords", r"of ([0-9]+) dwords per flip")]:
     a, n = avg(pat)
     print(f"{name} {a/1000 if name == kdwords else a:.1f} (n={n})")

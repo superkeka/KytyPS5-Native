@@ -673,32 +673,61 @@ static void* Client(void* arg) {
 	return NULL;
 }
 
+// Opens the card's debugfs files. Called again, it puts the new files under the descriptors already in use.
+static int OpenCard(void) {
+	glob_t g;
+	if (glob("/sys/kernel/debug/dri/*/amdgpu_regs", 0, NULL, &g) != 0 || g.gl_pathc == 0) {
+		fprintf(stderr, "kyty-lodhw: no debugfs amdgpu_regs (run as root, debugfs mounted)\n");
+		return -1;
+	}
+	char path[512];
+	snprintf(path, sizeof(path), "%s", g.gl_pathv[0]);
+	globfree(&g);
+	const int regs = open(path, O_RDWR | O_CLOEXEC);
+	if (regs < 0) {
+		fprintf(stderr, "kyty-lodhw: open %s: %s\n", path, strerror(errno));
+		return -1;
+	}
+	char* slash = strrchr(path, '/');
+	snprintf(slash + 1, sizeof(path) - (size_t)(slash + 1 - path), "amdgpu_gfxoff");
+	const int gfxoff = open(path, O_WRONLY | O_CLOEXEC);
+	if (gfxoff < 0) {
+		fprintf(stderr, "kyty-lodhw: no %s, op 16 unavailable\n", path);
+	}
+	if (g_regs < 0) {
+		g_regs = regs;
+	} else {
+		dup3(regs, g_regs, O_CLOEXEC);
+		close(regs);
+	}
+	if (g_gfxoff < 0 || gfxoff < 0) {
+		if (g_gfxoff >= 0) {
+			close(g_gfxoff);
+		}
+		g_gfxoff = gfxoff;
+	} else {
+		dup3(gfxoff, g_gfxoff, O_CLOEXEC);
+		close(gfxoff);
+	}
+	return 0;
+}
+
+// amdgpu bound to the card again (a system sleep does it) leaves the open files dead: every access fails.
+static void ReopenCardIfGone(void) {
+	uint32_t v = 0;
+	pthread_mutex_lock(&g_hw);
+	if (pread(g_regs, &v, 4, Off(kCpfStatus, 0)) != 4 && OpenCard() == 0) {
+		fprintf(stderr, "kyty-lodhw: amdgpu was bound again, registers reopened (CP_CPF_STATUS 0x%08x)\n", Rd(kCpfStatus));
+	}
+	pthread_mutex_unlock(&g_hw);
+}
+
 int main(int argc, char** argv) {
 	const char* path = argc > 1 ? argv[1] : "/run/kyty-lodhw.sock";
 	const int   gid  = argc > 2 ? atoi(argv[2]) : -1;
-	glob_t      g;
-	if (glob("/sys/kernel/debug/dri/*/amdgpu_regs", 0, NULL, &g) != 0 || g.gl_pathc == 0) {
-		fprintf(stderr, "kyty-lodhw: no debugfs amdgpu_regs (run as root, debugfs mounted)\n");
+	if (OpenCard() != 0) {
 		return 1;
 	}
-	g_regs = open(g.gl_pathv[0], O_RDWR | O_CLOEXEC);
-	if (g_regs < 0) {
-		fprintf(stderr, "kyty-lodhw: open %s: %s\n", g.gl_pathv[0], strerror(errno));
-		return 1;
-	}
-	{
-		char gfxoff[512];
-		snprintf(gfxoff, sizeof(gfxoff), "%s", g.gl_pathv[0]);
-		char* slash = strrchr(gfxoff, '/');
-		if (slash != NULL) {
-			snprintf(slash + 1, sizeof(gfxoff) - (size_t)(slash + 1 - gfxoff), "amdgpu_gfxoff");
-			g_gfxoff = open(gfxoff, O_WRONLY | O_CLOEXEC);
-		}
-		if (g_gfxoff < 0) {
-			fprintf(stderr, "kyty-lodhw: no %s, op 16 unavailable\n", gfxoff);
-		}
-	}
-	globfree(&g);
 	LoadGolden();
 
 	const int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
@@ -726,6 +755,7 @@ int main(int argc, char** argv) {
 		if (c < 0) {
 			continue;
 		}
+		ReopenCardIfGone();
 		pthread_t t;
 		if (pthread_create(&t, NULL, Client, (void*)(intptr_t)c) != 0) {
 			close(c);
