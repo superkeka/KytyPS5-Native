@@ -40,13 +40,13 @@ public:
 	    : AjmDecoder(0, 48000, encoding), m_max_channels(max_channels) {}
 
 	~AjmOpusDecoder() override {
-		avcodec_free_context(&m_context);
+		AjmCodecPool::Put(m_pool_key, &m_context);
 		av_packet_free(&m_packet);
 		av_frame_free(&m_frame);
 	}
 
 	AjmDecodeResult Initialize(const void* parameters, size_t parameters_size) override {
-		avcodec_free_context(&m_context);
+		AjmCodecPool::Put(m_pool_key, &m_context);
 		Reset();
 		auto result = MakeResult();
 		if (parameters == nullptr || parameters_size < sizeof(AjmDecOpusInitializeParameters)) {
@@ -64,6 +64,13 @@ public:
 		if (params.channel_num > m_max_channels) {
 			result.result = AJM_RESULT_TOO_MANY_CHANNELS | AJM_RESULT_FATAL;
 			return result;
+		}
+
+		m_pool_key = 0x10000u | (params.mapping_family << 8u) | params.channel_num;
+		m_context  = AjmCodecPool::Take(m_pool_key);
+		if (m_context != nullptr) {
+			SetFormat(params.channel_num, params.sample_rate, m_sample_encoding);
+			return MakeResult();
 		}
 
 		const auto* codec = avcodec_find_decoder(AV_CODEC_ID_OPUS);
@@ -263,7 +270,8 @@ private:
 	AVFrame*           m_frame   = nullptr;
 	AjmFfmpegConverter m_converter;
 	const uint32_t     m_max_channels;
-	uint32_t        m_frames_per_packet = 0;
+	uint32_t           m_pool_key          = 0;
+	uint32_t           m_frames_per_packet = 0;
 };
 
 }

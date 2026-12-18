@@ -965,7 +965,7 @@ int KYTY_SYSV_ABI AudioOut2PortGetState(AudioOut2PortHandle port, AudioOut2PortS
 		state->num_channels = audioout2_data_format_channels(port_state->data_format);
 		// Report where each port type plays, as sceAudioOutGetPortState does (audio.cpp). Every port
 		// used to report output 1 (the main output), so a title polling the state of its pad speaker
-		// and vibration ports saw no controller there and fed them silence (PPSA38500: no HD
+		// and vibration ports saw no controller there and fed them silence (no HD
 		// haptics or controller speaker). Pad ports play on the DualSense: 4.
 		if (!audioout2_port_type_is_object(port_state->port_type)) {
 			switch (audioout2_port_type_to_audio_out_type(port_state->port_type)) {

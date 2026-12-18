@@ -125,10 +125,22 @@ public:
 			return;
 		}
 
-		m_codec_context = avcodec_alloc_context3(m_codec);
 		m_parser        = av_parser_init(m_codec->id);
-		if (m_codec_context == nullptr || m_parser == nullptr ||
-		    avcodec_open2(m_codec_context, m_codec, nullptr) < 0) {
+		m_codec_context = AjmCodecPool::Take(POOL_KEY);
+		bool ready      = m_codec_context != nullptr;
+		if (ready) {
+			// What the streams before set from their headers.
+			m_codec_context->bit_rate    = 0;
+			m_codec_context->sample_rate = 0;
+			av_channel_layout_uninit(&m_codec_context->ch_layout);
+		} else {
+			m_codec_context = avcodec_alloc_context3(m_codec);
+			ready = m_codec_context != nullptr && avcodec_open2(m_codec_context, m_codec, nullptr) >= 0;
+			if (!ready) {
+				avcodec_free_context(&m_codec_context);
+			}
+		}
+		if (!ready || m_parser == nullptr) {
 			LOGF("AJM MP3: decoder initialization failed\n");
 			Release();
 		}
@@ -254,9 +266,7 @@ private:
 			av_parser_close(m_parser);
 			m_parser = nullptr;
 		}
-		if (m_codec_context != nullptr) {
-			avcodec_free_context(&m_codec_context);
-		}
+		AjmCodecPool::Put(POOL_KEY, &m_codec_context);
 	}
 
 	bool WriteFrame(const AVFrame* frame, void* output, size_t output_size, size_t* output_offset,
@@ -385,6 +395,8 @@ private:
 			}
 		}
 	}
+
+	static constexpr uint32_t POOL_KEY = 0x20000u;
 
 	const AVCodec*        m_codec         = nullptr;
 	AVCodecContext*       m_codec_context = nullptr;
