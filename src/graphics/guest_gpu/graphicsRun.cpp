@@ -115,7 +115,7 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 	// On the heap, not the caller's stack: the caller is often a guest thread, whose stack is guest
 	// memory, and libstdc++ before GCC 15 waits with a futex on the semaphore itself. On the native
 	// backend's guest memory that futex fails with EFAULT and acquire() throws (the release built on
-	// Ubuntu aborted in Gran Turismo 7's audio thread).
+	// Ubuntu aborted in a title's audio thread).
 	auto done = std::make_shared<std::binary_semaphore>(0);
 	SendCommand([operation = std::move(command), done]() mutable {
 		operation();
@@ -137,7 +137,7 @@ void GuestGpu::Submit(std::span<const uint32_t> commands, uint64_t flip_watermar
 	Enqueue(std::move(submission));
 }
 
-void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands) {
+void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands, uint64_t flip_watermark) {
 	EXIT_IF(commands.empty());
 
 	EXIT_NOT_IMPLEMENTED(queue < ComputeQueueBase || queue >= ComputeQueueBase + ComputeQueueCount);
@@ -147,6 +147,8 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands)
 	submission.type     = SubmissionType::Commands;
 	submission.queue_id = 1 + compute_queue;
 	submission.commands = commands;
+	submission.flip_watermark =
+	    flip_watermark != UINT64_MAX ? flip_watermark : m_renderer.GetVideoOut().NextFlipRequestId();
 	Enqueue(std::move(submission));
 }
 
@@ -568,7 +570,7 @@ void GuestGpu::ThreadRun(void* data) {
 				// out engine flips at a vblank whatever the GPU is doing. With native rendering the blocked
 				// submission is a frame's CPU tail (its GPU work is done), and its wait for a buffer to stop
 				// being displayed (AgcDcbWaitUntilSafeForRendering) can only end once a later flip is shown:
-				// the flip goes first. My First GT's quality mode stopped here for good.
+				// the flip goes first. A title stopped here for good.
 				if (selected_queue < 0 && NativeGpu::PrimaryRendering() && gpu->m_queues[0].size() > 1 &&
 				    gpu->m_queues[0].front().blocked) {
 					auto& gfx  = gpu->m_queues[0];

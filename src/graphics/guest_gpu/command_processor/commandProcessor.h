@@ -108,15 +108,18 @@ public:
 	void DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y, uint32_t thread_group_z,
 	                    uint32_t mode);
 	void DispatchIndirect(uint64_t args_addr, uint32_t mode);
-	// libSceAgc's WaitUntilSafeForRendering (Pm4::KYTY_WAIT_FLIP_PAD_MAGIC): only flip requests older
-	// than `watermark` (NextFlipRequestId() when the wait was recorded) hold the buffer, and of the GPU
-	// (SetFlip) flips only those whose release ran before the wait: VideoOut's EopFlipOrder() <= `eop_mark`
-	// (UINT64_MAX: every released one). See VideoOutDriver::IsSafeForRendering.
-	bool WaitFlipDone(uint32_t video_out_handle, uint32_t display_buffer_index, uint64_t watermark, uint64_t eop_mark);
-	// VideoOutDriver::EopFlipOrder(): how many flip releases have run, the mark of a WaitUntilSafe pad.
+	// libSceAgcDriver's WaitUntilSafeForRendering on the display buffer whose label is at `label`: only flip requests
+	// older than the buffer's watermark (SetFlipWatermark: NextFlipRequestId() when it was submitted) hold the buffer,
+	// and of the GPU (SetFlip) flips only those whose release ran before the wait: VideoOut's EopFlipOrder() <=
+	// `eop_mark` (UINT64_MAX: every released one). Suspends the processor while the buffer is held. False when `label`
+	// is no display buffer's label. See VideoOutDriver::IsSafeForRendering.
+	bool WaitSafeForRendering(uint64_t label, uint64_t eop_mark, bool* safe);
+	// VideoOutDriver::EopFlipOrder(): how many flip releases have run, where a WaitUntilSafe wait stands among them.
 	[[nodiscard]] uint64_t VideoOutEopFlipOrder() const;
-	// Whether `address` is a VideoOut display buffer label (its WAIT_REG_MEM_64 is WaitFlipDone's).
-	[[nodiscard]] bool IsVideoOutBufferLabel(uint64_t address) const;
+	// The WaitUntilSafeForRendering wait at `packet` in a buffer this processor runs: the EOP flip order when it first
+	// reached it, kept while the wait holds the processor (a suspended packet runs again). UINT64_MAX once passed.
+	uint64_t WaitSafeMark(const uint32_t* packet);
+	void     WaitSafePassed() { m_wait_safe_packet = nullptr; }
 	void ProcessPssr(const Pssr::Request& request);
 	void TriggerEvent(uint32_t event_type, uint32_t event_index, uint64_t event_address = 0);
 
@@ -137,7 +140,7 @@ public:
 	Pm4ProcessResult Process(Pm4Execution& execution, std::span<const uint32_t> commands);
 	void             ProcessIndirectBuffer(std::span<const uint32_t> commands, bool chain);
 
-	// Flip requests from this id on are newer than the command buffer being processed (WaitFlipDone).
+	// Flip requests from this id on are newer than the command buffer being processed (WaitSafeForRendering).
 	void SetFlipWatermark(uint64_t watermark) { m_flip_watermark = watermark; }
 
 	[[nodiscard]] bool IsAsyncComputeQueue() const { return m_interrupt_event_id >= 0x20; }
@@ -170,6 +173,8 @@ private:
 	const uint32_t m_flush_draws                 = Config::GetFlushDraws();
 	uint32_t       m_draws                       = 0; // Since the buffer start or CountDraw's flush
 	uint64_t       m_flip_watermark              = UINT64_MAX;
+	const uint32_t* m_wait_safe_packet           = nullptr; // WaitSafeMark
+	uint64_t        m_wait_safe_mark             = UINT64_MAX;
 	uint64_t       m_synthetic_occlusion_counter = 0;
 	bool           m_predicate_skip              = false;
 };

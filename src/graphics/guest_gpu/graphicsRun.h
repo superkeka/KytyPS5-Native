@@ -37,9 +37,9 @@ public:
 
 	// Submitted command memory is borrowed and must remain valid until GPU execution completes.
 	// `flip_watermark`: NextFlipRequestId() when the guest submitted the buffer (default: now), for
-	// its waits for a flip (CommandProcessor::WaitFlipDone).
+	// its waits for a flip (CommandProcessor::WaitSafeForRendering).
 	void Submit(std::span<const uint32_t> commands, uint64_t flip_watermark = UINT64_MAX);
-	void SubmitCompute(uint32_t queue, std::span<const uint32_t> commands);
+	void SubmitCompute(uint32_t queue, std::span<const uint32_t> commands, uint64_t flip_watermark = UINT64_MAX);
 	void SubmitFlipPreparation(uint64_t request_id);
 	// A DCB's flip the GPU has just passed (native labels, from the tracker): prepared on the GPU
 	// thread ahead of queued submissions, as the PS5 kernel queues it from the end-of-pipe interrupt.
