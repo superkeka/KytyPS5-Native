@@ -1139,6 +1139,9 @@ public:
 		*vmhub  = f.vmhub;
 		return true;
 	}
+	// Reserved private KFD VA for KfdEopEvent's 32 KiB signal page (past the 31 compute queues + relay queue).
+	static constexpr uint64_t kKfdSignalPageVa = 0x6e0000000000ull + 32ull * 0x10000000ull;
+
 	static constexpr uint32_t kInfoGpuvmFault = 0x23; // AMDGPU_INFO_GPUVM_FAULT, for older uapi headers
 
 private:
