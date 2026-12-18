@@ -1961,7 +1961,7 @@ static bool DangerTag342(Device* d, Common* c) {
 // Result on BC-250: the CP picks the right branch (with or without VALID) but does not come back from it
 // (a chain, not a call): the rest of the IB runs only when no branch is taken. With each branch ending in
 // a chain back to the rest of the IB (PROBE_CONDIB_CHAINBACK=1) then and else both come back. MODE 1
-// with a false condition took the else target in that run: a translator gives MODE 2 with an else of its own.
+// with a false condition took the else target in that run: a forwarder gives MODE 2 with an else of its own.
 static bool DangerCondIb(Device* d, Common* c) {
 	const bool valid = getenv("PROBE_CONDIB_VALID") == NULL || getenv("PROBE_CONDIB_VALID")[0] != '0';
 	printf("== danger condib: COND_INDIRECT_BUFFER (libSceAgc's branch) on the gfx ring, sizes %s VALID\n",
@@ -2219,7 +2219,7 @@ static bool DangerAtomicAndOrder(Device* d, Common* c) {
 	return ok;
 }
 
-// libSceAgc's ACB packets as it writes them, without the shader-type bit (header bit 1) the translator
+// libSceAgc's ACB packets as it writes them, without the shader-type bit (header bit 1) the forwarder
 // sets for MEC: does the BC-250's MEC run them as the PS5's does? One job per step on the compute ring,
 // each checked by what it writes; the first that does not finish stops the run (a stopped MEC needs a
 // reboot with gpu_recovery=0). Steps: a store dispatch (SET_SH_REG, DISPATCH_DIRECT), EVENT_WRITE,
@@ -2394,7 +2394,7 @@ static bool DangerMecForms(Device* d, Common* c) {
 
 // The guest's own GPU waits (libSceAgc's AgcDcbWaitRegMem: WAIT_REG_MEM and WAIT_REG_MEM_64, ENGINE_SEL ME
 // or PFP, any compare function) as written, on the gfx ring: whether the BC-250's CP runs them as the PS5's
-// does, so the translator can pass them through. Each step is one job, the wait then a WRITE_DATA marker;
+// does, so the forwarder can pass them through. Each step is one job, the wait then a WRITE_DATA marker;
 // the first one that does not finish stops the run. Memory is UC so a value the CPU writes later is seen.
 // WAITFORMS_STEP=<index> runs one step (0-9 ran on 2.11; 10-23 are LESS, LESS_EQUAL and GREATER, met at once).
 static bool DangerWaitForms(Device* d, Common* c) {
@@ -2425,7 +2425,7 @@ static bool DangerWaitForms(Device* d, Common* c) {
 	    {"64-bit EQUAL, PFP, met", true, 0x113u, 0x200000007ull, 0x200000007ull, ~0ull, 0},
 	    {"64-bit EQUAL, ME, released by the CPU after 100 ms", true, 0x13u, 0x300000000ull, 0x300000008ull, ~0ull, 100},
 	    {"32-bit EQUAL, PFP, released by the CPU after 100 ms", false, 0x113u, 0, 9, 0xffffffffu, 100},
-	    // The translated MEM_SEMAPHORE wait: 64-bit NOT_EQUAL 0 on the PFP with CACHE_POLICY BYPASS (0x06000114).
+	    // The forwarded MEM_SEMAPHORE wait: 64-bit NOT_EQUAL 0 on the PFP with CACHE_POLICY BYPASS (0x06000114).
 	    {"64-bit NOT_EQUAL 0, PFP, BYPASS, met", true, 0x06000114u, 1, 0, ~0ull, 0},
 	    {"64-bit NOT_EQUAL 0, PFP, BYPASS, met only in the high half", true, 0x06000114u, 0x100000000ull, 0, ~0ull, 0},
 	    // The functions not run yet, LESS (1), LESS_EQUAL (2) and GREATER (6), each met when the CP gets there. The values
@@ -2809,7 +2809,7 @@ static bool DangerExitGuard(Device* d, Common* c) {
 }
 
 // P5 of the direct-execution plan: does the CPU see a label that a RELEASE_MEM wrote with only the
-// guest's own event (no GLM/GL2 write-back, which the translator adds today)? Per GPU mapping type of
+// guest's own event (no GLM/GL2 write-back, which the forwarder adds today)? Per GPU mapping type of
 // cached GTT: the gfx ring writes the label (BOTTOM_OF_PIPE_TS, DATA_SEL 1, no cache actions), then
 // waits on a dword the CPU writes once it saw the label or gave up after 50 ms; the job's own fence
 // (which writes back GL2) comes only after that.
@@ -3107,10 +3107,10 @@ static bool DangerClock(Device* d, Common* c) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The guest's own packet forms the translator keeps behind a switch until the board has run them (copydata,
-// atomicops, memsem, condexec2). Each step is one job on the ring the translator would send the packet to, followed
+// The guest's own packet forms the forwarder keeps behind a switch until the board has run them (copydata,
+// atomicops, memsem, condexec2). Each step is one job on the ring the forwarder would send the packet to, followed
 // by a WRITE_DATA marker, so a CP that stops on the packet is told apart from one that ran it and went on. A gfx step
-// uses the header libSceAgc writes in a DCB (no shader-type bit), a compute step the header the translator sends to
+// uses the header libSceAgc writes in a DCB (no shader-type bit), a compute step the header the forwarder sends to
 // MEC (shader-type bit set). The compute steps run on compute ring 1, so --awake's wave on ring 0 does not hold them up.
 
 // Packet header for the ring a step runs on.
@@ -3198,7 +3198,7 @@ static bool GuestMem(Device* d, Bo* mem, uint64_t va) {
 // from or to a register stops the gfx ring from a user IB (probe regindex). COPYDATA_RING=gfx (default) or compute,
 // COPYDATA_STEP=mem,mem64,memobs,imm,imm64,clock or all (default), COPYDATA_DST=2 (default), 5 or (gfx only) 1 for the
 // immediate and clock steps, COPYDATA_ENGINE=0 (default, the ME) or 1 (gfx only, the PFP: libSceAgc's DCB form takes
-// ENGINE_SEL from the low bit of the title's source enum, and the translator passes both). The clock read stopped an idle
+// ENGINE_SEL from the low bit of the title's source enum, and the forwarder passes both). The clock read stopped an idle
 // gfx ring before (GFXOFF): the clock step runs only with --awake, or with COPYDATA_CLOCK_IDLE=1 to find out on purpose.
 // A compute-ring step that stops MEC can take the board down (exitguard): run compute steps one at a time, last.
 static bool DangerCopyData(Device* d, Common* c) {
@@ -3321,7 +3321,7 @@ static bool DangerCopyData(Device* d, Common* c) {
 }
 
 // What a no-return ATOMIC_MEM op leaves in memory, by gfx10's TC_OP (Linux navi10_enum.h): bit 6 no return, bit 5
-// 64 bits, the low five bits the op. INC and DEC wrap at the source as the TC's do. False for an op the translator's
+// 64 bits, the low five bits the op. INC and DEC wrap at the source as the TC's do. False for an op the forwarder's
 // IntegerAtomicOp does not pass.
 static bool AtomicExpect(uint32_t tc_op, uint64_t old, uint64_t src, uint64_t cmp, uint64_t* out) {
 	const bool     wide = (tc_op & 0x20u) != 0;
@@ -3375,7 +3375,7 @@ static uint64_t AtomicSource(uint32_t tc_op) {
 	}
 }
 
-// ATOMIC_MEM 0x1E with every no-return integer TC_OP the translator passes with KYTY_NATIVE_GPU_ATOMIC_OPS=1, in
+// ATOMIC_MEM 0x1E with every no-return integer TC_OP the forwarder passes with KYTY_NATIVE_GPU_ATOMIC_OPS=1, in
 // libSceAgc's form (agc_atomic_mem: header 0xC0071E00, CONTROL = ENGINE [31:30] | CACHE_POLICY [26:25] | COMMAND [11:8]
 // | ATOMIC [6:0], address, source, compare, loop interval; the fields as Linux's nvd.h PACKET3_ATOMIC_MEM). One op per job
 // on a word with a known old value, its neighbour dword checked too, a WRITE_DATA marker after it. ATOMIC_OP=<hex>[,..]
@@ -3383,10 +3383,10 @@ static uint64_t AtomicSource(uint32_t tc_op) {
 // confirm, as libSceAgc's own uses; 1, loop until the returned old value equals CMP, only for a returning CMPSWAP, as IntegerAtomicOp passes it),
 // ATOMIC_ENGINE 0 (the ME) or 1 (default, the PFP, as libSceAgc's DCB form sets it). CMPSWAP compares with the old value,
 // so it swaps; a COMMAND 1 compare that never holds would loop. ATOMIC_RING=compute runs the ops on compute ring 1 with
-// the compute shader-type bit (default ops 67,6f,70, ENGINE 0, COMMAND 2 only): the translator still has the tracker
+// the compute shader-type bit (default ops 67,6f,70, ENGINE 0, COMMAND 2 only): the forwarder still has the tracker
 // perform an ACB's ATOMIC_MEM on the CPU, though the MEC has a full ATOMIC_MEM handler (stock and Sony gen2 decode
 // ATOMIC, COMMAND and CACHE_POLICY as the ME does). A stopped MEC can take the board down: one op per run, last.
-// The translated MEM_SEMAPHORE's counter (ADD_64 0x6f, SWAP_64 0x67, SUB_64 0x70 on guest memory, which is cached GTT
+// The forwarded MEM_SEMAPHORE's counter (ADD_64 0x6f, SWAP_64 0x67, SUB_64 0x70 on guest memory, which is cached GTT
 // mapped NC) has to reach the CPU: ATOMIC_POLICY=<0..3> sets the op's CACHE_POLICY [26:25] (0 LRU, default, 1 STREAM,
 // 2 NOA, 3 BYPASS), ATOMIC_MEM_NC=1 puts the word in a cached GTT buffer with BoBind's default MTYPE (NC) instead of the
 // UC one, each op's word in a 256-byte line of its own (no GL2 line an earlier op left behind). With either set, the job
@@ -3412,7 +3412,7 @@ static bool DangerAtomicOps(Device* d, Common* c) {
 	}
 	if (cs && (command != 2u || engine != 0u)) {
 		// A COMMAND 1 loop whose compare never holds would stop MEC, which can take the board down; the compute ring runs
-		// only the translated MEM_SEMAPHORE's form.
+		// only the forwarded MEM_SEMAPHORE's form.
 		printf("  the compute ring runs ATOMIC_CMD=2 with ATOMIC_ENGINE=0 only\n");
 		return false;
 	}
@@ -3438,7 +3438,7 @@ static bool DangerAtomicOps(Device* d, Common* c) {
 			p = *e == ',' ? e + 1 : e;
 		}
 	} else if (cs) {
-		// The translated MEM_SEMAPHORE's ops: SWAP_64, ADD_64, SUB_64, no return.
+		// The forwarded MEM_SEMAPHORE's ops: SWAP_64, ADD_64, SUB_64, no return.
 		ops[num_ops++] = 0x67u;
 		ops[num_ops++] = 0x6fu;
 		ops[num_ops++] = 0x70u;
@@ -3492,12 +3492,12 @@ static bool DangerAtomicOps(Device* d, Common* c) {
 		const uint64_t src  = AtomicSource(op);
 		uint64_t       want = 0;
 		if (!AtomicExpect(op, old, src, old, &want)) {
-			printf("  op 0x%02x: not an integer op the translator passes; skipped\n", op);
+			printf("  op 0x%02x: not an integer op the forwarder passes; skipped\n", op);
 			ok = false;
 			continue;
 		}
 		if (command == 1u && (op & 0x1fu) != 0x08u) {
-			// The translator passes COMMAND 1 only on a compare-swap; any other op would wait for a compare it has no
+			// The forwarder passes COMMAND 1 only on a compare-swap; any other op would wait for a compare it has no
 			// return value for.
 			printf("  op 0x%02x: COMMAND 1 only with CMPSWAP; skipped\n", op);
 			ok = false;
@@ -3613,8 +3613,8 @@ static bool DangerAtomicOps(Device* d, Common* c) {
 	return ok;
 }
 
-// An ACB's packets on compute ring 1 (the ring Kyty's ACB translator uses) in the form the title wrote them: libSceAgc
-// leaves the shader-type bit out of ACB headers, and the translator sets it on every packet but SET_SH_REG,
+// An ACB's packets on compute ring 1 (the ring Kyty's ACB forwarder uses) in the form the title wrote them: libSceAgc
+// leaves the shader-type bit out of ACB headers, and the forwarder sets it on every packet but SET_SH_REG,
 // DISPATCH_DIRECT/INDIRECT, ACQUIRE_MEM, DMA_DATA, EVENT_WRITE and RELEASE_MEM (MecPlainOp). The MEC handlers of
 // WRITE_DATA, COPY_DATA, WAIT_REG_MEM/_64, COND_EXEC and ATOMIC_MEM decode body dwords only, the same in stock and Sony
 // gen2, and none reads ENGINE_SEL. One packet form per run, MECPLAIN_STEP=<step> (required): "wd" WRITE_DATA (DST_SEL 5,
@@ -3623,7 +3623,7 @@ static bool DangerAtomicOps(Device* d, Common* c) {
 // "wait64rel" the same released by the CPU after 50 ms (MECPLAIN_FUNC 3 EQUAL, default, or 5 GREATER_EQUAL), "condexec"
 // COND_EXEC over a WRITE_DATA (word MECPLAIN_WORD, default 0: skipped), "atomic" ATOMIC_MEM SWAP_64 COMMAND 2, "sh"
 // SET_SH_REG + DISPATCH_DIRECT of the store shader (run on compute ring 0 by mecforms). MECPLAIN_BIT=1 sets the
-// shader-type bit (the translator's form, the control). Each packet is followed by a marker in the bit form compute ring
+// shader-type bit (the forwarder's form, the control). Each packet is followed by a marker in the bit form compute ring
 // 1 has run (copydata, condexec). Never SET_BASE (no MEC handler in stock or Sony), never an IB or CHAIN on MEC (a stopped
 // MEC took the board down: exitguard).
 static bool DangerMecPlain(Device* d, Common* c) {
@@ -3986,7 +3986,7 @@ static bool DangerWaitFlush(Device* d, Common* c) {
 	return seen_flush;
 }
 
-// regforms: the register forms libSceAgc can write that the translator leaves out, one per process.
+// regforms: the register forms libSceAgc can write that the forwarder leaves out, one per process.
 // REGFORM=dmapreop   ATOMIC_MEM ADD_RTN, then DMA_DATA with SAS from CP_ME_ATOMIC_PREOP_LO (0x30174) into memory
 // REGFORM=copypreop  ATOMIC_MEM ADD_RTN, then COPY_DATA SRC_SEL 6 (the atomic's return data) into memory
 // REGFORM=wruc|wrcx|wrsh  WRITE_DATA DST_SEL 0 to a UCONFIG, context or SH register
@@ -4231,7 +4231,7 @@ static bool DangerCpDmaTail(Device* d, Common* c) {
 	return ok;
 }
 
-// What the translator sends for a title's MEM_SEMAPHORE (case IT_MEM_SEMAPHORE, translated), in one gfx job on a
+// What the forwarder sends for a title's MEM_SEMAPHORE (case IT_MEM_SEMAPHORE, forwarded), in one gfx job on a
 // 64-bit counter in an NC word: the signal's ATOMIC_MEM on the ME (ADD_64 of 1, or SWAP_64 to 1 with SEMTRANS_TYPE=1;
 // COMMAND 2, CACHE_POLICY BYPASS: 0x0600026f / 0x06000267), then the wait's WAIT_REG_MEM_64 for != 0 on the PFP with
 // BYPASS (0x06000114), then its SUB_64 of 1 (0x06000270), then a marker. The PFP's wait sits ahead of the ME, which
@@ -4241,7 +4241,7 @@ static bool DangerCpDmaTail(Device* d, Common* c) {
 static bool DangerSemTrans(Device* d, Common* c) {
 	const bool     swap  = getenv("SEMTRANS_TYPE") != NULL && strcmp(getenv("SEMTRANS_TYPE"), "1") == 0;
 	const uint64_t start = getenv("SEMTRANS_START") != NULL ? strtoull(getenv("SEMTRANS_START"), NULL, 0) : 0u;
-	printf("== danger semtrans: a translated MEM_SEMAPHORE signal then wait in one gfx job (signal type %d, counter %" PRIu64 ")\n",
+	printf("== danger semtrans: a forwarded MEM_SEMAPHORE signal then wait in one gfx job (signal type %d, counter %" PRIu64 ")\n",
 	       swap ? 1 : 0, start);
 	Bo uc;
 	if (!GuestMem(d, &uc, 0x0740000000ull)) {
@@ -4450,7 +4450,7 @@ static bool DangerMemSem(Device* d, Common* c) {
 }
 
 // A title's COND_EXEC (AgcDcbCondExec: header 0xC0032200, address & ~3, 0, EXEC_COUNT & 0x3fff) over a WRITE_DATA and
-// a store dispatch, the generic form the translator passes with KYTY_NATIVE_GPU_COND_EXEC=1, on the gfx ring. With the
+// a store dispatch, the generic form the forwarder passes with KYTY_NATIVE_GPU_COND_EXEC=1, on the gfx ring. With the
 // word 1 both run; with 0 neither does, and the WRITE_DATA after the range lands either way. The packet itself is
 // proven (condexec); this is the shape of a guest range. CONDEXEC2_WORD=1 or 0 runs one (default both, 1 first).
 static bool DangerCondExec2(Device* d, Common* c) {
@@ -4561,6 +4561,469 @@ static bool DangerRegIndexNoRead(Device* d, Common* c, uint32_t op, uint32_t off
 		_exit(3); // freeing buffers would wait on the stopped ring
 	}
 	const bool ok = m[0] == 0x64646464u;
+	BoDestroy(d, &mem);
+	return ok;
+}
+
+// WRITE_DATA of value to va (memory, write confirm): the marker the cases below put after the packet under test.
+static void IbMarker(Ib* ib, uint64_t va, uint32_t value) {
+	IbPush(ib, Pkt3Gfx(0x37u, 4));
+	IbPush(ib, (5u << 8) | (1u << 20));
+	IbPush(ib, (uint32_t)va);
+	IbPush(ib, (uint32_t)(va >> 32));
+	IbPush(ib, value);
+}
+
+// Runs ib on the gfx ring (1 s) and reports the fence, the context state and the marker word. A stopped ring or a
+// lost context ends the process: freeing buffers would wait on the ring.
+static bool GfxJobMarker(Device* d, Common* c, Ib* ib, Bo* const* bos, uint32_t num_bos, volatile uint32_t* marker,
+                         uint32_t want) {
+	IbPad(ib);
+	uint64_t seq = 0;
+	int      r   = SubmitOn(d, AMDGPU_HW_IP_GFX, 0, &c->ib, ib, bos, num_bos, &seq);
+	int      w   = r == 0 ? WaitOn(d, AMDGPU_HW_IP_GFX, 0, seq, 1.0) : r;
+	int64_t  st  = ContextState(d);
+	printf("  job: %s, ctx 0x%" PRIx64 ", marker 0x%08x (%s)\n", w == 1 ? "TIMEOUT" : ErrStr(w), (uint64_t)st, *marker,
+	       *marker == want ? "landed" : "missing");
+	if (w != 0 || st != 0) {
+		_exit(3);
+	}
+	return *marker == want;
+}
+
+// INDEX_ATTRIBUTES_INDIRECT (0x91) as the library writes it, {0xC0029100, addr & ~0xF, addr_hi, index}: the PFP
+// reads the 16-byte entry at addr + index * 16, {u64 index base, u32 index buffer size, u32 index type}, and sets
+// the index base, size and VGT_DMA_INDEX_TYPE from it. One entry (a second buffer holding 16-bit {0, 1, 2}, size 3,
+// type 0), index 0, no draw; a WRITE_DATA after it shows the CP ran it and went on.
+static bool DangerOp91(Device* d, Common* c) {
+	printf("== danger op91: INDEX_ATTRIBUTES_INDIRECT (0x91) on the gfx ring, then WRITE_DATA\n");
+	Bo mem, idx;
+	memset(&idx, 0, sizeof(idx));
+	int r = MemCreate(d, &mem, MEM_GTT, 64 * KiB, NULL);
+	if (r == 0) {
+		r = BoBind(d, &mem, 0x0700000000ull, AMDGPU_VM_MTYPE_UC);
+	}
+	if (r == 0) {
+		r = MemCreate(d, &idx, MEM_GTT, 64 * KiB, NULL);
+	}
+	if (r == 0) {
+		r = BoBind(d, &idx, 0x0710000000ull, AMDGPU_VM_MTYPE_UC);
+	}
+	if (r != 0) {
+		printf("  setup failed: %s\n", ErrStr(r));
+		return false;
+	}
+	volatile uint32_t* m     = (volatile uint32_t*)mem.cpu;
+	volatile uint16_t* ix    = (volatile uint16_t*)idx.cpu;
+	Bo*                bos[] = {&mem, &idx};
+	m[0]                     = 0;
+	ix[0]                    = 0;
+	ix[1]                    = 1;
+	ix[2]                    = 2;
+	m[0x40]                  = (uint32_t)idx.va; // the entry at 0x100
+	m[0x41]                  = (uint32_t)(idx.va >> 32);
+	m[0x42]                  = 3u; // index buffer size
+	m[0x43]                  = 0u; // index type: 16-bit
+	__sync_synchronize();
+	const uint64_t entry = mem.va + 0x100;
+	Ib             ib    = {.n = 0};
+	IbPush(&ib, Pkt3Gfx(0x91u, 3));
+	IbPush(&ib, (uint32_t)entry & ~0xfu);
+	IbPush(&ib, (uint32_t)(entry >> 32));
+	IbPush(&ib, 0u); // index 0
+	printf("  packet %08x %08x %08x %08x, entry {0x%" PRIx64 ", %u, %u}\n", ib.dw[0], ib.dw[1], ib.dw[2], ib.dw[3],
+	       (uint64_t)idx.va, m[0x42], m[0x43]);
+	IbMarker(&ib, mem.va, 0x91919191u);
+	const bool ok = GfxJobMarker(d, c, &ib, bos, 2, &m[0], 0x91919191u);
+	BoDestroy(d, &idx);
+	BoDestroy(d, &mem);
+	return ok;
+}
+
+// PRIME_UTCL2 (0x5D) in the library's graphics-buffer form (bit 30 of word 1), {0xC0035D00, 0x40000000 |
+// prime_mode << 3 | permission, addr & ~0x3FFF, addr_hi, num_pages}, on one page of a mapped buffer, then a WRITE_DATA.
+// OP5D_PERM (default 3), OP5D_MODE (default 0). The primed page holds a pattern checked after the job.
+static bool DangerOp5d(Device* d, Common* c) {
+	const char*    perm_env = getenv("OP5D_PERM");
+	const char*    mode_env = getenv("OP5D_MODE");
+	const uint32_t perm     = perm_env != NULL ? (uint32_t)strtoul(perm_env, NULL, 0) : 3u;
+	const uint32_t mode     = mode_env != NULL ? (uint32_t)strtoul(mode_env, NULL, 0) : 0u;
+	printf("== danger op5d: PRIME_UTCL2 (0x5D) permission %u, prime_mode %u on the gfx ring, then WRITE_DATA\n", perm, mode);
+	Bo  mem;
+	int r = MemCreate(d, &mem, MEM_GTT, 64 * KiB, NULL);
+	if (r == 0) {
+		r = BoBind(d, &mem, 0x0700000000ull, AMDGPU_VM_MTYPE_UC);
+	}
+	if (r != 0) {
+		printf("  setup failed: %s\n", ErrStr(r));
+		return false;
+	}
+	volatile uint32_t* m     = (volatile uint32_t*)mem.cpu;
+	Bo*                bos[] = {&mem};
+	m[0]                     = 0;
+	for (uint32_t i = 0; i < 4096 / 4; i++) {
+		m[0x4000 / 4 + i] = 0x5d000000u + i;
+	}
+	__sync_synchronize();
+	const uint64_t page = mem.va + 0x4000; // 16 KiB aligned
+	Ib             ib   = {.n = 0};
+	IbPush(&ib, Pkt3Gfx(0x5du, 4));
+	IbPush(&ib, 0x40000000u | ((mode & 1u) << 3) | (perm & 7u));
+	IbPush(&ib, (uint32_t)page & 0xffffc000u);
+	IbPush(&ib, (uint32_t)(page >> 32));
+	IbPush(&ib, 1u); // num_pages
+	printf("  packet %08x %08x %08x %08x %08x\n", ib.dw[0], ib.dw[1], ib.dw[2], ib.dw[3], ib.dw[4]);
+	IbMarker(&ib, mem.va, 0x5d5d5d5du);
+	bool     ok     = GfxJobMarker(d, c, &ib, bos, 1, &m[0], 0x5d5d5d5du);
+	uint32_t intact = 0;
+	for (uint32_t i = 0; i < 4096 / 4; i++) {
+		intact += m[0x4000 / 4 + i] == 0x5d000000u + i ? 1u : 0u;
+	}
+	printf("  primed page intact: %u of 1024 dwords\n", intact);
+	ok = ok && intact == 1024u;
+	BoDestroy(d, &mem);
+	return ok;
+}
+
+// The library's jump as a title writes it in a graphics buffer: every buffer of a chain starts with a REWIND whose VALID is
+// set and ends with INDIRECT_BUFFER {next, size | 0x2f300000} (VMID field 0xF, bits 21:20, CACHE_POLICY 2, no bit 23).
+// The user IB1 calls the first buffer as an IB2 (size | bit 23 | CACHE_POLICY 3); each buffer stores a value, and a
+// WRITE_DATA after the call in the IB1 shows whether the CP came back. IB2VMID_E_HOPS buffers (default 3, at most 200).
+static bool DangerTitleChain(Device* d, Common* c) {
+	const char*    hops_env = getenv("IB2VMID_E_HOPS");
+	const uint32_t hops     = hops_env != NULL ? (uint32_t)strtoul(hops_env, NULL, 0) : 3u;
+	if (hops < 2 || hops > 200) {
+		printf("  IB2VMID_E_HOPS must be 2..200\n");
+		return false;
+	}
+	printf("== danger ib2-vmid e: a chain of %u buffers in the title's form (REWIND VALID, jump control | 0x2f300000)\n", hops);
+	Bo mem, body;
+	memset(&body, 0, sizeof(body));
+	int r = MemCreate(d, &mem, MEM_GTT, 64 * KiB, NULL);
+	if (r == 0) {
+		r = BoBind(d, &mem, 0x0700000000ull, AMDGPU_VM_MTYPE_UC);
+	}
+	if (r == 0) {
+		r = MemCreate(d, &body, MEM_GTT, 64 * KiB, NULL);
+	}
+	if (r == 0) {
+		r = BoBind(d, &body, 0x0710000000ull, 0);
+	}
+	if (r != 0) {
+		printf("  setup failed: %s\n", ErrStr(r));
+		return false;
+	}
+	volatile uint32_t* m     = (volatile uint32_t*)mem.cpu;
+	Bo*                bos[] = {&mem, &body};
+	m[0]                     = 0;
+	for (uint32_t i = 0; i < hops; i++) {
+		m[0x40 + i] = 0;
+	}
+	const uint32_t kHopDw = 16, kHopBytes = 0x100;
+	for (uint32_t i = 0; i < hops; i++) {
+		uint32_t*      b     = (uint32_t*)body.cpu + (size_t)i * kHopBytes / 4;
+		const uint64_t store = mem.va + 0x100 + 4ull * i;
+		b[0]                 = Pkt3Gfx(0x59u, 1); // REWIND, VALID
+		b[1]                 = 0x80000000u;
+		b[2]                 = Pkt3Gfx(0x37u, 4);
+		b[3]                 = (5u << 8) | (1u << 20);
+		b[4]                 = (uint32_t)store;
+		b[5]                 = (uint32_t)(store >> 32);
+		b[6]                 = 0x1c000000u + i;
+		for (uint32_t k = 7; k < kHopDw; k++) {
+			b[k] = 0xffff1000u;
+		}
+		if (i + 1 < hops) {
+			const uint64_t next = body.va + (uint64_t)(i + 1) * kHopBytes;
+			b[12]               = Pkt3Gfx(0x3fu, 3);
+			b[13]               = (uint32_t)next & ~3u;
+			b[14]               = (uint32_t)(next >> 32);
+			b[15]               = kHopDw | 0x2f300000u;
+			if (i == 0) {
+				printf("  jump %08x %08x %08x %08x\n", b[12], b[13], b[14], b[15]);
+			}
+		}
+	}
+	__sync_synchronize();
+	uint32_t call[4];
+	PutIb2(call, body.va, kHopDw);
+	call[3] |= 3u << 28;
+	Ib ib = {.n = 0};
+	for (uint32_t i = 0; i < 4; i++) {
+		IbPush(&ib, call[i]);
+	}
+	printf("  packet %08x %08x %08x %08x\n", call[0], call[1], call[2], call[3]);
+	IbMarker(&ib, mem.va, 0x1c1c1c1cu);
+	bool     ok  = GfxJobMarker(d, c, &ib, bos, 2, &m[0], 0x1c1c1c1cu);
+	uint32_t ran = 0;
+	for (uint32_t i = 0; i < hops; i++) {
+		ran += m[0x40 + i] == 0x1c000000u + i ? 1u : 0u;
+	}
+	printf("  buffers that ran: %u of %u, the last store 0x%08x\n", ran, hops, m[0x40 + hops - 1]);
+	ok = ok && ran == hops;
+	BoDestroy(d, &body);
+	BoDestroy(d, &mem);
+	return ok;
+}
+
+// An INDIRECT_BUFFER call from the user IB1 into an IB2 of the same process whose control word carries a VMID
+// field (bits 27:24), as the title writes it. IB2VMID_STEP (required, one per run): a: VMID 0 (control), b: VMID 0xF,
+// c: VMID 0xF and bit 22; d: the IB2 (called with CACHE_POLICY 3) ends with the library's jump, a CHAIN (bit 20) with
+// VMID IB2VMID_D_VMID (default 0xF) and CACHE_POLICY 3, into a third buffer. The IB2 and the third buffer store a
+// value each; a WRITE_DATA after the call in the IB1 shows whether the CP came back.
+static bool DangerIb2Vmid(Device* d, Common* c) {
+	const char* step  = getenv("IB2VMID_STEP");
+	const char* dvenv = getenv("IB2VMID_D_VMID");
+	uint32_t    extra = 0;
+	bool        chain = false;
+	if (step != NULL && strcmp(step, "a") == 0) {
+		extra = 0;
+	} else if (step != NULL && strcmp(step, "b") == 0) {
+		extra = 0xfu << 24;
+	} else if (step != NULL && strcmp(step, "c") == 0) {
+		extra = (0xfu << 24) | (1u << 22);
+	} else if (step != NULL && strcmp(step, "d") == 0) {
+		extra = 3u << 28;
+		chain = true;
+	} else if (step != NULL && strcmp(step, "e") == 0) {
+		return DangerTitleChain(d, c);
+	} else {
+		printf("  IB2VMID_STEP must be a, b, c, d or e\n");
+		return false;
+	}
+	printf("== danger ib2-vmid %s: INDIRECT_BUFFER from a user IB on the gfx ring, control | 0x%08x%s\n", step, extra,
+	       chain ? ", the IB2 chains to a third buffer" : "");
+	Bo mem, body;
+	memset(&body, 0, sizeof(body));
+	int r = MemCreate(d, &mem, MEM_GTT, 64 * KiB, NULL);
+	if (r == 0) {
+		r = BoBind(d, &mem, 0x0700000000ull, AMDGPU_VM_MTYPE_UC);
+	}
+	if (r == 0) {
+		r = MemCreate(d, &body, MEM_GTT, 64 * KiB, NULL);
+	}
+	if (r == 0) {
+		r = BoBind(d, &body, 0x0710000000ull, 0);
+	}
+	if (r != 0) {
+		printf("  setup failed: %s\n", ErrStr(r));
+		return false;
+	}
+	volatile uint32_t* m     = (volatile uint32_t*)mem.cpu;
+	Bo*                bos[] = {&mem, &body};
+	m[0]                     = 0;
+	m[0x40]                  = 0;
+	m[0x41]                  = 0;
+	uint32_t* b              = (uint32_t*)body.cpu;
+	b[0]                     = Pkt3Gfx(0x37u, 4); // the IB2: WRITE_DATA to mem + 0x100
+	b[1]                     = (5u << 8) | (1u << 20);
+	b[2]                     = (uint32_t)(mem.va + 0x100);
+	b[3]                     = (uint32_t)((mem.va + 0x100) >> 32);
+	b[4]                     = 0x1b2c0de5u;
+	uint32_t ib2_dw          = 8;
+	for (uint32_t i = 5; i < 8; i++) {
+		b[i] = 0xffff1000u;
+	}
+	if (chain) {
+		const uint32_t vmid  = dvenv != NULL ? (uint32_t)strtoul(dvenv, NULL, 0) & 0xfu : 0xfu;
+		const uint64_t third = body.va + 0x1000;
+		uint32_t*      t     = (uint32_t*)body.cpu + 0x1000 / 4;
+		t[0]                 = Pkt3Gfx(0x37u, 4); // the third buffer: WRITE_DATA to mem + 0x104
+		t[1]                 = (5u << 8) | (1u << 20);
+		t[2]                 = (uint32_t)(mem.va + 0x104);
+		t[3]                 = (uint32_t)((mem.va + 0x104) >> 32);
+		t[4]                 = 0x1b2c0de6u;
+		for (uint32_t i = 5; i < 8; i++) {
+			t[i] = 0xffff1000u;
+		}
+		for (uint32_t i = 8; i < 12; i++) {
+			b[i] = 0xffff1000u;
+		}
+		b[12]  = Pkt3Gfx(0x3fu, 3); // the jump ends the IB2
+		b[13]  = (uint32_t)third & ~3u;
+		b[14]  = (uint32_t)(third >> 32);
+		b[15]  = 8u | (vmid << 24) | (1u << 23) | (1u << 20) | (3u << 28);
+		ib2_dw = 16;
+		printf("  chain %08x %08x %08x %08x\n", b[12], b[13], b[14], b[15]);
+	}
+	__sync_synchronize();
+	uint32_t call[4];
+	PutIb2(call, body.va, ib2_dw);
+	call[3] |= extra;
+	Ib ib = {.n = 0};
+	for (uint32_t i = 0; i < 4; i++) {
+		IbPush(&ib, call[i]);
+	}
+	printf("  packet %08x %08x %08x %08x\n", call[0], call[1], call[2], call[3]);
+	IbMarker(&ib, mem.va, 0x1b2b2b2bu);
+	bool ok = GfxJobMarker(d, c, &ib, bos, 2, &m[0], 0x1b2b2b2bu);
+	printf("  IB2 store 0x%08x (%s)\n", m[0x40], m[0x40] == 0x1b2c0de5u ? "ran" : "did not run");
+	ok = ok && m[0x40] == 0x1b2c0de5u;
+	if (chain) {
+		printf("  third buffer store 0x%08x (%s)\n", m[0x41], m[0x41] == 0x1b2c0de6u ? "ran" : "did not run");
+		ok = ok && m[0x41] == 0x1b2c0de6u;
+	}
+	BoDestroy(d, &body);
+	BoDestroy(d, &mem);
+	return ok;
+}
+
+// REWIND (0x59) as the library writes it, {0xC0005900, 0x80000000}, with VALID (bit 31) already set at submission,
+// inside an IB2 called from the user IB1 on the gfx ring (control: size | VALID | CACHE_POLICY 3). The IB2 stores a
+// value before each REWIND and one after the last; REWIND_COUNT 1 (default) or more. Never a REWIND without VALID:
+// the CP would wait on it.
+static bool DangerRewindValid(Device* d, Common* c) {
+	const char*    count_env = getenv("REWIND_COUNT");
+	const uint32_t n         = count_env != NULL ? (uint32_t)strtoul(count_env, NULL, 0) : 1u;
+	if (n == 0 || n > 1000) {
+		printf("  REWIND_COUNT must be 1..1000\n");
+		return false;
+	}
+	printf("== danger rewind-valid: %u REWIND with VALID set in an IB2 on the gfx ring\n", n);
+	Bo mem, body;
+	memset(&body, 0, sizeof(body));
+	int r = MemCreate(d, &mem, MEM_GTT, 64 * KiB, NULL);
+	if (r == 0) {
+		r = BoBind(d, &mem, 0x0700000000ull, AMDGPU_VM_MTYPE_UC);
+	}
+	if (r == 0) {
+		r = MemCreate(d, &body, MEM_GTT, 64 * KiB, NULL);
+	}
+	if (r == 0) {
+		r = BoBind(d, &body, 0x0710000000ull, 0);
+	}
+	if (r != 0) {
+		printf("  setup failed: %s\n", ErrStr(r));
+		return false;
+	}
+	volatile uint32_t* m     = (volatile uint32_t*)mem.cpu;
+	Bo*                bos[] = {&mem, &body};
+	for (uint32_t i = 0; i < 0x2000 / 4; i++) {
+		m[i] = 0;
+	}
+	uint32_t* b0 = (uint32_t*)body.cpu;
+	uint32_t* b  = b0;
+	for (uint32_t k = 0; k <= n; k++) {
+		const uint64_t at = mem.va + 0x100 + 4u * k; // k < n: before REWIND k; k == n: after the last
+		*b++              = Pkt3Gfx(0x37u, 4);
+		*b++              = (5u << 8) | (1u << 20);
+		*b++              = (uint32_t)at;
+		*b++              = (uint32_t)(at >> 32);
+		*b++              = 0xa0000000u | k;
+		if (k < n) {
+			*b++ = Pkt3Gfx(0x59u, 1);
+			*b++ = 0x80000000u; // VALID
+		}
+	}
+	while (((b - b0) & 7) != 0) {
+		*b++ = 0xffff1000u;
+	}
+	const uint32_t dwords = (uint32_t)(b - b0);
+	__sync_synchronize();
+	uint32_t call[4];
+	PutIb2(call, body.va, dwords);
+	call[3] |= 3u << 28; // CACHE_POLICY 3
+	Ib ib = {.n = 0};
+	for (uint32_t i = 0; i < 4; i++) {
+		IbPush(&ib, call[i]);
+	}
+	printf("  call %08x %08x %08x %08x, REWIND %08x %08x, IB2 %u dwords\n", call[0], call[1], call[2], call[3],
+	       Pkt3Gfx(0x59u, 1), 0x80000000u, dwords);
+	IbMarker(&ib, mem.va, 0x59595959u);
+	bool     ok     = GfxJobMarker(d, c, &ib, bos, 2, &m[0], 0x59595959u);
+	uint32_t landed = 0;
+	for (uint32_t k = 0; k <= n; k++) {
+		landed += m[0x100 / 4 + k] == (0xa0000000u | k) ? 1u : 0u;
+	}
+	printf("  stores in the IB2: %u of %u; first 0x%08x, last (after the last REWIND) 0x%08x\n", landed, n + 1,
+	       m[0x100 / 4], m[0x100 / 4 + n]);
+	ok = ok && landed == n + 1;
+	BoDestroy(d, &body);
+	BoDestroy(d, &mem);
+	return ok;
+}
+
+// One packet form per process: the dwords of OPGEN_PKT (hex, no 0x) from the user IB1 on the gfx ring, then a
+// WRITE_DATA marker. "lo+OFF" / "hi+OFF" stand for the low / high half of the scratch buffer's address + OFF (64 KiB GTT,
+// UC; the marker is at offset 0, so use offsets from 0x100). Before the job OPGEN_FILL "OFF=VAL[xN]" writes N dwords
+// (decimal, default 1) of VAL at OFF; after it OPGEN_EXPECT "OFF=VAL" checks dwords. OPGEN_GDS=1 adds a 4 KiB GDS buffer
+// to the job (a GDS partition for its VMID). The marker proves the CP ran the packet and went on; only EXPECT shows an
+// effect. The forms run with it are in the README.
+static bool DangerOpGen(Device* d, Common* c) {
+	const char* pkt_env = getenv("OPGEN_PKT");
+	const char* fill    = getenv("OPGEN_FILL");
+	const char* expect  = getenv("OPGEN_EXPECT");
+	const char* gds_env = getenv("OPGEN_GDS");
+	const bool  use_gds = gds_env != NULL && strcmp(gds_env, "1") == 0;
+	if (pkt_env == NULL || pkt_env[0] == '\0') {
+		printf("  OPGEN_PKT (hex dwords) is required\n");
+		return false;
+	}
+	Bo mem, gds;
+	memset(&gds, 0, sizeof(gds));
+	int r = MemCreate(d, &mem, MEM_GTT, 64 * KiB, NULL);
+	if (r == 0) {
+		r = BoBind(d, &mem, 0x0700000000ull, AMDGPU_VM_MTYPE_UC);
+	}
+	if (r == 0 && use_gds) {
+		r = BoCreate(d, &gds, 4 * KiB, AMDGPU_GEM_DOMAIN_GDS, 0);
+	}
+	if (r != 0) {
+		printf("  setup failed: %s\n", ErrStr(r));
+		return false;
+	}
+	volatile uint32_t* m     = (volatile uint32_t*)mem.cpu;
+	Bo*                bos[] = {&mem, &gds};
+	char               buf[2048];
+	char *             s, *t;
+	for (uint32_t i = 0; i < 64 * KiB / 4; i++) {
+		m[i] = 0;
+	}
+	if (fill != NULL) {
+		snprintf(buf, sizeof(buf), "%s", fill);
+		for (t = strtok_r(buf, " ,", &s); t != NULL; t = strtok_r(NULL, " ,", &s)) {
+			char*          e;
+			const uint32_t off = (uint32_t)strtoul(t, &e, 16);
+			const uint32_t val = *e == '=' ? (uint32_t)strtoul(e + 1, &e, 16) : 0u;
+			const uint32_t n   = *e == 'x' ? (uint32_t)strtoul(e + 1, NULL, 10) : 1u;
+			for (uint32_t k = 0; k < n && off / 4 + k < 64 * KiB / 4; k++) {
+				m[off / 4 + k] = val;
+			}
+		}
+	}
+	__sync_synchronize();
+	Ib ib = {.n = 0};
+	snprintf(buf, sizeof(buf), "%s", pkt_env);
+	for (t = strtok_r(buf, " ,", &s); t != NULL; t = strtok_r(NULL, " ,", &s)) {
+		if (strncmp(t, "lo+", 3) == 0 || strncmp(t, "hi+", 3) == 0) {
+			const uint64_t va = mem.va + strtoul(t + 3, NULL, 16);
+			IbPush(&ib, t[0] == 'l' ? (uint32_t)va : (uint32_t)(va >> 32));
+		} else {
+			IbPush(&ib, (uint32_t)strtoul(t, NULL, 16));
+		}
+	}
+	printf("== danger opgen: packet 0x%02x on the gfx ring%s, then WRITE_DATA\n  packet", (ib.dw[0] >> 8) & 0xffu,
+	       use_gds ? " (GDS buffer in the job)" : "");
+	for (uint32_t i = 0; i < ib.n; i++) {
+		printf(" %08x", ib.dw[i]);
+	}
+	printf("\n");
+	IbMarker(&ib, mem.va, 0x0b0b0b0bu);
+	bool ok = GfxJobMarker(d, c, &ib, bos, use_gds ? 2 : 1, &m[0], 0x0b0b0b0bu);
+	if (expect != NULL) {
+		snprintf(buf, sizeof(buf), "%s", expect);
+		for (t = strtok_r(buf, " ,", &s); t != NULL; t = strtok_r(NULL, " ,", &s)) {
+			char*          e;
+			const uint32_t off  = (uint32_t)strtoul(t, &e, 16) & (64 * KiB - 4);
+			const uint32_t want = *e == '=' ? (uint32_t)strtoul(e + 1, NULL, 16) : 0u;
+			const uint32_t got  = m[off / 4];
+			printf("  +0x%04x: 0x%08x, want 0x%08x (%s)\n", off, got, want, got == want ? "as expected" : "NOT as expected");
+			ok = ok && got == want;
+		}
+	}
+	if (use_gds) {
+		BoDestroy(d, &gds);
+	}
 	BoDestroy(d, &mem);
 	return ok;
 }
@@ -6233,11 +6696,11 @@ static bool PrtKfdMapFlush(PrtKfd* q, const PrtKfdMem* m) {
 	return Ioctl(q->fd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &mp) == 0;
 }
 
-// P-5. Does a KFD queue cache PRT translations? A wave on a KFD queue (lane 0) reads X in a loop and logs (value,
+// P-5. Does a KFD queue cache PRT forwardings? A wave on a KFD queue (lane 0) reads X in a loop and logs (value,
 // epoch, GPU time). The render node rebinds X while it runs, waits for the page-table update and only then bumps the
 // epoch: 1 a buffer (pattern) over PRT, no flush; 2 PRT over the buffer, no flush; 3 the buffer again, then a KFD map
 // ioctl (FlushKfdTlb's flush); 4 PRT again, then PRT_TLB_FLUSH_CMD (e.g. the kyty-lodhw op-14 helper; without it the
-// KFD map flush). Reads of the old value after the epoch changed are stale translations; the case prints how many and
+// KFD map flush). Reads of the old value after the epoch changed are stale forwardings; the case prints how many and
 // for how long. Both states are valid PTEs, so no fault is expected.
 static bool DangerPrtKfdTlb(Device* d, Common* c) {
 	(void)c;
@@ -6607,14 +7070,14 @@ static bool DangerPrtGfx(Device* d, Common* c, const char* step) {
 // 0) as VGT_DMA_MAX_SIZE, index buffer lo, hi, index count, initiator 0x80 (UNROLLED_INST) | the title's NOT_EOP 0x20}.
 // The stock PFP and Sony's gen2 PFP read it alike; the ME draws N times, VGT_OBJECT_ID = table[i] before each, the
 // initiator with GRBM_SKEW_NO_DEC 0x100 (gen2: 0x120) on all but the last draw. Gen2 first sets NUM_INSTANCES = N, the
-// stock microcode does not; without NOT_EOP the stock ME splits the draws into chunks of 8. So the translator sends
+// stock microcode does not; without NOT_EOP the stock ME splits the draws into chunks of 8. So the forwarder sends
 // NUM_INSTANCES N, then the packet with NOT_EOP set. This case draws one triangle of a 32-bit index buffer {2, 0, 1}
 // through a legacy (non-NGG) wave64 VS with rasterization killed (no PS, no render target), and the VS (multiinst.s)
 // logs every invocation's InstanceID and VertexID. The object id itself never reaches the VS (VGT_DRAW_PAYLOAD_CNTL 0;
 // MULTIINST_PAYLOAD sets that register, gfx10.1's OBJECT_ID_INST_EN is bit 2) and is never read back: a COPY_DATA of
 // VGT_OBJECT_ID stopped the ring (regindex). MULTIINST_MODE (comma list, default plain,sony), one job each:
 // plain  NUM_INSTANCES N, DRAW_INDEX_2: the control, a plain instanced draw (N x 3 records, instances 0..N-1);
-// sony   NUM_INSTANCES N, then 0x3A N with NOT_EOP: what the translator will send (N x 3 records, as plain);
+// sony   NUM_INSTANCES N, then 0x3A N with NOT_EOP: what the forwarder will send (N x 3 records, as plain);
 // stale  NUM_INSTANCES N + 2, then 0x3A N with NOT_EOP: what the stock CP does without the prologue;
 // chunk  NUM_INSTANCES N, then 0x3A N without NOT_EOP (N defaults to 10 here): the stock ME's chunks of 8.
 // MULTIINST_N sets N (1..16, default 3). Run stale and chunk alone, after plain and sony. A WRITE_DATA marker follows
@@ -6848,7 +7311,7 @@ static void Usage(const char* argv0) {
 	printf("usage: %s [--device PATH] [--max-alloc-gib N] [--danger CASE [--awake SEC]] [--blob FILE [--vgprs N]] [probe...]\n",
 	       argv0);
 	printf("probes: info va alloc dispatch identity bandwidth coherency dmabuf submit ib2 dot2emu (default: all)\n");
-	printf("danger cases (owner approval required, run alone): waitflush regforms vmfault vmfault-read long sqkill semtrans dot2c dot2x gds gdsdma crossqueue uconfig tag342 mecforms atomicmem atomicand atomicand-order atomicops copydata memsem mecplain uconfig-w cpdma-tail condib condexec condexec2 exitguard labelvis clock regindex-{sh,ctx,uc,uc342,sh-nr,ctx-nr} shadow shadow-restore shadow-pushpop multiinst\n");
+	printf("danger cases (owner approval required, run alone): waitflush regforms vmfault vmfault-read long sqkill semtrans dot2c dot2x gds gdsdma crossqueue uconfig tag342 mecforms atomicmem atomicand atomicand-order atomicops copydata memsem mecplain uconfig-w cpdma-tail condib condexec condexec2 exitguard labelvis clock regindex-{sh,ctx,uc,uc342,sh-nr,ctx-nr} shadow shadow-restore shadow-pushpop multiinst op91 op5d ib2-vmid rewind-valid opgen\n");
 	printf("PRT cases, in risk order: prt-map prt-split prt-read-compute prt-write-compute prt-kfd-tlb prt-replace-race prt-cp-compute prt-gfx-{copy,dma,write,wait,dispatch}\n");
 }
 
@@ -6978,6 +7441,16 @@ int main(int argc, char** argv) {
 			ok = DangerRegIndexNoRead(&d, &c, 0x63u, (0xb900u - 0xb000u) / 4, "COMPUTE_USER_DATA_0");
 		} else if (strcmp(danger, "regindex-ctx-nr") == 0) {
 			ok = DangerRegIndexNoRead(&d, &c, 0x9fu, (0x28030u - 0x28000u) / 4, "PA_SC_SCREEN_SCISSOR_TL");
+		} else if (strcmp(danger, "op91") == 0) {
+			ok = DangerOp91(&d, &c);
+		} else if (strcmp(danger, "op5d") == 0) {
+			ok = DangerOp5d(&d, &c);
+		} else if (strcmp(danger, "ib2-vmid") == 0) {
+			ok = DangerIb2Vmid(&d, &c);
+		} else if (strcmp(danger, "rewind-valid") == 0) {
+			ok = DangerRewindValid(&d, &c);
+		} else if (strcmp(danger, "opgen") == 0) {
+			ok = DangerOpGen(&d, &c);
 		} else if (strcmp(danger, "shadow") == 0) {
 			ok = DangerShadow(&d, &c, false);
 		} else if (strcmp(danger, "shadow-restore") == 0) {
