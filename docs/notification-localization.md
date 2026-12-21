@@ -1,7 +1,7 @@
 # Notification localization
 
-Trophy notification subtitles use the configured console language. Trophy names still come
-from the game's metadata. The launcher trophy dialogs are unchanged.
+Trophy notification subtitles use the configured console language. Trophy names come from the game's
+metadata. The launcher's trophy dialogs are not localized this way.
 
 Edit `assets/localization/<locale>.json`, using flat UTF-8 string values:
 

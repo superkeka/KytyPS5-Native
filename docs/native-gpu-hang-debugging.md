@@ -1,15 +1,15 @@
 # Debugging native GPU hangs on the BC-250
 
-How a hang of the native backend (`src/graphics/native_gpu`) is narrowed down to one packet or one
-shader.
+This page shows how to narrow a hang of the native backend (`src/graphics/native_gpu`) down to one packet
+or one shader.
 
-By default nothing stays hung. A watchdog notices a stuck gfx job or a GPU page fault well inside
-amdgpu's own timeout, stops the title's GPU work and ends the game with exit code 70; the log says
-why. That is enough to find most causes (sections 1 and 3).
+By default a watchdog notices a stuck gfx job or a GPU page fault well inside amdgpu's own timeout, stops
+the title's GPU work and ends the game with exit code 70. The log says why. That is
+enough to find most causes (sections 1 and 3).
 
 To look at a ring while it is hung, run with `amdgpu.gpu_recovery=0` and
-`KYTY_NATIVE_GPU_ON_HANG=disable`: the ring stays hung, the board stays on SSH, and its state can be
-read (sections 2 and 4). After such a capture the board needs a reboot.
+`KYTY_NATIVE_GPU_ON_HANG=disable`. The ring then stays hung, SSH keeps working and the GPU's state can be
+read (sections 2 and 4). The board needs a reboot afterwards.
 
 Scripts referred to below are in `tools/bc250-runs/` (copied to `/home/deck/dev/kyty-runs/` on the
 board) and `tools/bc250-native-probe/`.
@@ -25,8 +25,9 @@ native shadow: tracker stuck at 2999 (slot 1) for 12 s; draining
 native shadow: stop (timeout): ... 3 guest waits released, rings idle after 14 ms
 ```
 
-A different stop is not a hang: `native shadow: STOP: a form the direct path does not run: ...`
-(exit code 71) names a command form with no rule yet, and the address it was found at.
+Exit code 71 is a different stop, and nothing hung. The log line
+`native shadow: STOP: a form the direct path does not run: ...` names a command form with no rule yet and
+the address it was found at.
 
 Slot 0 is the gfx ring; slot n > 0 is amdgpu compute ring n - 1 (ACBs with
 `KYTY_NATIVE_GPU_ACB_RINGS`). At a stop the backend releases the guest waits it knows about (the
@@ -59,9 +60,9 @@ KYTY_NATIVE_GPU_BREADCRUMBS=/home/deck/dev/kyty-runs/gt-crumbs KYTY_NATIVE_GPU_B
 ```
 
 Every submission writes its guest buffer (`dcb_N.bin`, `acbdcb_N.bin`) and the forwarded IB
-(`ib_N.bin`, `acbib_N.bin`) to a ring of N slots; `last.txt` / `acblast.txt` name the newest slot.
-Files are `fdatasync`ed, so they survive a hard reset; frames get several times slower, which can
-move a timing-dependent hang.
+(`ib_N.bin`, `acbib_N.bin`) to a ring of N slots. `last.txt` and `acblast.txt` name the newest slot. The
+files are `fdatasync`ed, so they survive a hard reset. Frames get several times slower, which can move a
+hang that depends on timing.
 
 - `tools/bc250-native-probe/ib_dump.py FILE` lists draws, dispatches, DMA, waits.
 - For a stuck wait: list every WAIT_REG_MEM (address, function, reference) in the newest IBs of each
@@ -104,22 +105,29 @@ factors; TCP: shader memory). Faults at addresses near 0 are a base register nob
 
 ## Cases found this way
 
-**Compute rings sharing one barrier fence.** A guest wait becomes "RELEASE_MEM fence := N; WAIT
-fence == N". All compute rings used one fence address; with ACB queues on two rings running at once,
-one ring overwrote the other's N between its release and its wait, and that wait never ended (CP busy,
-SPI idle, WAIT_REG_MEM in the header dump; breadcrumbs showed waits for 5 and 8 on the same
-address). Each compute ring now has its own fence in its tracker slot.
+### Compute rings sharing one barrier fence
 
-**Tessellation factor ring not programmed.** The title gives the ring to
-`sceAgcDriverSetTFRing` / `sceAgcDriverSetHsOffchipParam`, and the PS5 driver programs it. Nobody
-did on the native path: the first tessellated draws made the GE write tess factors at GPU address 0
-(GE2 faults at 0x0-0x1e000), the waves stopped at `s_endpgm` with memory violations, and the gfx ring
-hung. Every gfx IB's preamble now writes VGT_TF_RING_SIZE, VGT_HS_OFFCHIP_PARAM and
-VGT_TF_MEMORY_BASE(_HI) (the `_UMD` registers) from those calls.
+A guest wait becomes "RELEASE_MEM fence := N; WAIT fence == N", and all compute rings used one fence
+address. With ACB queues running on two rings at once, one ring overwrote the other's N between its
+release and its wait, and that wait never ended. The registers showed CP busy, SPI idle and WAIT_REG_MEM
+in the header dump. The breadcrumbs showed waits for 5 and 8 on the same address.
+
+Each compute ring now has its own fence in its tracker slot.
+
+### Tessellation factor ring not programmed
+
+The title gives the ring to `sceAgcDriverSetTFRing` and `sceAgcDriverSetHsOffchipParam`, and the PS5
+driver programs it. The native path did not. The first tessellated draws made the GE write tess factors at
+GPU address 0 (GE2 faults at 0x0-0x1e000), the waves stopped at `s_endpgm` with memory violations, and the
+gfx ring hung.
+
+Every gfx IB's preamble now writes VGT_TF_RING_SIZE, VGT_HS_OFFCHIP_PARAM and VGT_TF_MEMORY_BASE(_HI)
+(the `_UMD` registers) from those calls.
 
 ## Launch pitfalls
 
-- Steam's `reaper` is a subreaper: a distrobox container first started inside a game launch stays its
-  child, and Steam then reports the game as running after it exits. `kyty-steam.sh` starts the
-  container through `systemd-run --user` first.
-- Kyty's "Sign in to PlayStation Network" dialog waits on a black screen; Return or Cross closes it.
+- Steam may report the game as running after it exits. Its `reaper` is a subreaper, so a distrobox
+  container first started inside a game launch stays its child. `kyty-steam.sh` starts the container
+  through `systemd-run --user` first.
+- A black screen at launch may be Kyty's "Sign in to PlayStation Network" dialog waiting for input. Return
+  or Cross closes it.

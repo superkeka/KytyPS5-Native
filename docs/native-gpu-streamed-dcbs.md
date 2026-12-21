@@ -1,24 +1,25 @@
 # Streamed DCBs: the GPU starts while the scan goes on
 
-How the native backend (`src/graphics/native_gpu`) gets a title's graphics command buffer (DCB) onto
-the gfx ring before the whole of it is scanned, and what each part does.
+The native backend (`src/graphics/native_gpu`) puts a title's graphics command buffer (DCB) on the gfx
+ring in parts, before the whole of it is scanned. This page describes the parts and the rules that keep
+them from hanging the ring.
 
 ## What runs
 
 A title's buffer runs from the title's own memory. `SafeForms::BufferScan` walks its packet headers,
-following INDIRECT_BUFFER calls and chains, and builds a plan: segments the CP runs as written, each an
-IB2, and the cuts between them (an interrupt, a wait on a word the CPU writes, a register table the CP
-cannot load as written). `Pm4Forwarder` writes the packets of the cuts and the calls of the segments.
-A form the plan has no cut for stops the session: the log names the form and its address.
+follows INDIRECT_BUFFER calls and chains, and builds a plan. The plan holds the segments the CP runs as
+written, each an IB2, and the cuts between them: an interrupt, a wait on a word the CPU writes, a register
+table the CP cannot load as written. `Pm4Forwarder` writes the packets of the cuts and the calls of the
+segments. A form the plan has no cut for stops the session, and the log names the form and its address.
 
 ## Where a DCB is cut into parts
 
-The CP waits for nobody while it has work. Before it waits for the next part it writes that part's
-number into the scratch page (`kStreamDryOffset`), so the scan knows that the CP has read everything
-handed over so far (`StreamDryLocked`). The scan asks at the entry and the exit of each IB of the
-buffer; when the CP is out of work, the plan built so far is a part of its own and goes to the ring,
-and the scan goes on after it. While the CP has work the scan runs on, so a buffer the GPU would not
-start earlier stays in one part.
+A buffer is cut only when the CP has run out of work. Before the CP waits for the next part it writes
+that part's number into the scratch page (`kStreamDryOffset`), which tells the scan that everything handed
+over so far has been read (`StreamDryLocked`). The scan checks this at the entry and the exit of each IB
+of the buffer. If the CP is out of work, the plan built so far goes to the ring as a part and the scan
+goes on after it. If the CP still has work, the scan runs on, and a buffer the GPU would not start earlier
+stays in one part.
 
 A part never ends inside a COND_EXEC's range or behind a gate. What the buffer's GPU work writes is
 noted at the buffer's end, for the scans of the buffers after it.
@@ -37,47 +38,47 @@ trampoline n (scratch page): [INDIRECT_BUFFER CHAIN -> slot of part n, exact siz
 1. The first part goes in an ordinary CS that ends with a WAIT_REG_MEM on a counter in the scratch page
    (uncached, so the CPU's store reaches the CP) and a chain to trampoline 1. The wait runs on the PFP,
    which parses nothing past it until the counter is raised.
-2. Each later part is copied to a free IB slot (`NativeSubmitter::WriteStreamIb`; it never waits for a
-   busy slot: the submission still running may be the very one whose CP waits for this part). Its
-   trampoline gets a chain to it with the exact size, then the counter is raised. The CP, already
-   waiting, goes on.
+2. Each later part is copied to a free IB slot by `NativeSubmitter::WriteStreamIb`. It never waits for a
+   busy slot, because the submission holding that slot may be the one whose CP waits for this part. The
+   part's trampoline gets a chain to it with the exact size, then the counter is raised and the waiting CP
+   goes on.
 3. The last part ends without a wait: its trampoline chains to it, the CP returns to the ring, and the
    head CS's fence follows.
 
-The CP thus sees one continuous stream: no preamble between parts, no context switch, no new job.
-The slots stay taken until the head CS completes.
+The CP sees one continuous stream, with no preamble, context switch or new job between parts. The slots
+stay taken until the head CS completes.
 
-Why trampolines: an INDIRECT_BUFFER packet carries the size of its target, and the size of part n is
-known only once the part is laid out. The chain at the end of part n-1 goes to a fixed 8-dword
-trampoline, and the trampoline, written when part n is ready, carries the exact size.
+The trampolines are there because an INDIRECT_BUFFER packet carries the size of its target, and the size
+of part n is known only once the part is laid out. The chain at the end of part n-1 goes to a fixed
+8-dword trampoline. The trampoline is written when part n is ready and carries the exact size.
 
 ### Rules that keep it from hanging
 
-Each was a hang before it was a rule.
+Each of these rules was added after a hang.
 
-- **Preamble from the start state.** `Forward` builds a buffer's preamble from the committed shadow,
-  i.e. the state where the buffer *ends*. For a whole DCB that is harmless (the title sets what it needs
-  at the start of a frame); a part's first draws continue the previous part's pass and got the targets
-  and formats of its last draws: vertex waves stuck exporting.
-  Parts take their preamble from the start state (`SetPreambleFromStart`); streamed parts after the
-  first have none at all (`SetNoPreamble`).
-- **A trampoline is reused only once the CP is past it.** There are 60 trampolines; the worker runs
-  far ahead of the GPU. Each streamed part starts with a PFP WRITE_DATA of
-  its number, and `PublishStreamLocked` waits until the CP has entered the part that last used the
-  trampoline it is about to rewrite.
-- **One stream at a time.** A stream still open when the next DCB in parts of the same round begins is
-  ended first. With two open chains, the first CP followed a trampoline nobody had written yet (the PFP
-  then parsed zeros).
-- **Never block while the CP waits for us.** A submission that would wait for a busy slot while a stream
-  is open ends the stream first (`NativeSubmitter::SetBeforeBlockingWait`). A compute IB took a slot of
-  the stream, waited for the stream's head to finish, and the head waited for a part that came only
-  after that submission.
-- **A full gfx batch during a stream is the stream's next part**, not a CS of its own queued behind it.
-- **The chain always ends.** The worker flushes once more after its pump loop if a stream is still
-  open, so the CP is never left waiting.
+- Parts take their preamble from the start state (`SetPreambleFromStart`), and streamed parts after the
+  first have none (`SetNoPreamble`). `Forward` builds a buffer's preamble from the committed shadow, which
+  is the state where the buffer *ends*. A whole DCB does not mind, since the title sets what it needs at
+  the start of a frame. The first draws of a part continue the previous part's pass, though; they got the
+  targets and formats of the part's last draws, and vertex waves stuck exporting.
+- A trampoline is reused only once the CP is past it. There are 60 trampolines, and the worker runs far
+  ahead of the GPU. Each streamed part starts with a PFP WRITE_DATA of its number, and
+  `PublishStreamLocked` waits until the CP has entered the part that last used the trampoline it is about
+  to rewrite.
+- Only one stream is open at a time. A stream still open when the next DCB in parts of the same round
+  begins is ended first. With two open chains, the first CP followed a trampoline that had not been
+  written yet, and the PFP parsed zeros.
+- The worker never blocks while the CP waits for it. A submission that would wait for a busy slot while a
+  stream is open ends the stream first (`NativeSubmitter::SetBeforeBlockingWait`). In the hang, a compute
+  IB took a slot of the stream and waited for the stream's head to finish, while the head waited for a
+  part that came only after that submission.
+- A full gfx batch during a stream becomes the stream's next part. As a CS of its own it would queue
+  behind the stream.
+- If a stream is still open after the worker's pump loop, the worker flushes once more, so the CP is never
+  left waiting.
 
-When something does not fit (no free slot, a part longer than a slot, a buffer created since the head
-CS and so missing from its BO list), the chain is ended there and the rest goes as ordinary CSs.
+The chain is ended early when there is no free slot, when a part is longer than a slot, or when a buffer
+was created after the head CS and so is missing from its BO list. The rest then goes as ordinary CSs.
 
 ## Diagnostics
 
@@ -88,9 +89,9 @@ CS and so missing from its BO list), the chain is ended there and the rest goes 
 | `KYTY_NATIVE_GPU_FLIP_TRACE=1` | `flips.csv` with `dcb_latency_ms` (title's submission to the GPU's end), `game_gap_ms` (that to its next DCB), `acb_gap_ms`, `acb_latency_max_ms`, `irq_timeouts` |
 | `KYTY_LOG_SUBMITS=1`, `KYTY_LONG_WAITS=<ms>` | the title's DCB/ACB submissions and blocking waits with thread names and CLOCK_MONOTONIC times |
 
-`KYTY_NATIVE_GPU_FLIP_TRACE=gpu` reads the GPU clock with COPY_DATA around each span. With GFXOFF on,
-such a read on a ring that idles stops the CP, and a stream idles while it waits for the next part:
-use `=1` with the stream.
+Use `KYTY_NATIVE_GPU_FLIP_TRACE=1` with the stream. The other value, `gpu`, reads the GPU clock with
+COPY_DATA around each span. With GFXOFF on, such a read on an idle ring stops the CP, and a stream idles
+while it waits for the next part.
 
 A hang in a stream shows in the CP registers (see `native-gpu-hang-debugging.md`; `umr -f navi10`
 reads them on the BC-250): `CP_IB1_BASE` at `0x400003fd7840 + 32 * (n % 60)` is trampoline n

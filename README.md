@@ -2,10 +2,10 @@
 
 PS5 games natively on the PS5/BC-250 chip under Linux.
 
-A fork of [KytyPS5](https://github.com/KytyPS5/KytyPS5) that runs PS5 games GPU work natively on the
-AMD BC-250. The BC-250 has the PS5's APU ("Oberon", GPU gfx1013), so a game's shaders run on it
-unmodified and its command buffers run as written, patched only where stock Linux needs it. Vulkan
-only shows the finished frame. It will likely run on a PS5 under Linux too.
+A fork of [KytyPS5](https://github.com/KytyPS5/KytyPS5) for the AMD BC-250, a board with the PS5's APU
+("Oberon", GPU gfx1013). A game's shaders run on the GPU unmodified. Its command buffers run as written,
+except for the few packets stock Linux cannot take. Vulkan only shows the finished frame. It will likely
+run on a PS5 under Linux too.
 
 > [!IMPORTANT]
 > Not affiliated with Sony Interactive Entertainment or PlayStation. No games or system software are
@@ -20,9 +20,9 @@ only shows the finished frame. It will likely run on a PS5 under Linux too.
 3. Decky settings > Developer > Install Plugin from ZIP File
 4. In the plugin: Kernel config > Apply and reboot, then Install, then pick the games folder
 
-Games show up in the Steam library under Non-Steam as "Game (PS5)". The PS / Xbox button,
-Share+Options together or F10 open the in-game menu (resume, monitoring, exit game). The plugin
-keeps KytyPS5-Native and itself up to date.
+Games show up in the Steam library under Non-Steam as "Game (PS5)". The PS / Xbox button, Share+Options
+together or F10 opens the in-game menu, where you can resume, turn on monitoring or exit the game. The
+plugin updates KytyPS5-Native and itself.
 
 <table align="center">
   <tr>
@@ -35,11 +35,11 @@ keeps KytyPS5-Native and itself up to date.
   </tr>
 </table>
 
-Each game has a page in the plugin, also opened from the game's menu in the library
-(KytyPS5-Native...): its patches (cheats from the
+Each game has a page in the plugin. It also opens from the game's menu in the library
+(KytyPS5-Native...). On it you switch the game's add-ons and patches on and off and choose its present
+mode. The patches are cheats from the
 [HEN Cheats Collection](https://github.com/TeeKay87/HEN-Cheats-Collection) made for the game's exact
-version) and its add-ons, each with a switch, and the game's own settings: its present mode
-(Mailbox by default; FIFO suits a game that runs faster than the display).
+version. The present mode is Mailbox by default; FIFO suits a game that runs faster than the display.
 
 ### Any distribution
 
@@ -51,9 +51,8 @@ sudo ./install-helper.sh   # the root helper as a service (LOD statistics, KFD T
 ./kyty_launcher
 ```
 
-On the BC-250 native mode turns on by itself; `KYTY_NATIVE_GPU=0` turns it off.
-`kyty_emulator --game /path/to/game` runs a game without the launcher, `kyty_emulator --help` lists
-the options.
+On the BC-250 native mode turns on by itself; `KYTY_NATIVE_GPU=0` turns it off. To run a game without the
+launcher, use `kyty_emulator --game /path/to/game`. `kyty_emulator --help` lists the options.
 
 ## Status
 
@@ -93,22 +92,22 @@ the options.
 ## Requirements
 
 - BC-250 running Linux with the stock amdgpu driver
-- Memory for big games: VRAM 512 MB and GTT 14 GiB. More VRAM takes the RAM games need; without the
-  GTT limit games over 8 GiB of memory stall loading
+- VRAM 512 MB and GTT 14 GiB. A larger VRAM takes RAM away from games. Without the GTT limit, games that
+  use over 8 GiB of memory stall while loading
   - VRAM: on the modded P3.00 "Chipset Menu" BIOS, Chipset > GFX Configuration > UMA Frame Buffer
     Size. On the stock BIOS, `sudo ./bc250memcfg UMA_SIZE 512` with
     [bc250_memcfg](https://github.com/fanoush/bc250_memcfg), no flashing
   - GTT: `ttm.pages_limit=3670016` on the kernel command line
 - `options amdgpu sched_policy=2 vm_update_mode=0 cwsr_enable=0` in a file under `/etc/modprobe.d/`.
-  Without them expect lower performance or hangs; a notice at launch says so
+  Without them expect lower performance or hangs. If one is missing, a notice at launch names it
 
-The plugin sets the GTT limit and the amdgpu options. By hand, rebuild the initramfs if amdgpu loads
-from it, then reboot.
+The plugin sets the GTT limit and the amdgpu options for you. If you set them by hand, rebuild the
+initramfs if amdgpu loads from it, then reboot.
 
 ## Build
 
-With Clang, CMake, Ninja, glslang and the SDL3 development libraries (on an immutable system, inside
-a [Distrobox](https://distrobox.it/) container):
+You need Clang, CMake, Ninja, glslang and the SDL3 development libraries. On an immutable system, build
+inside a [Distrobox](https://distrobox.it/) container.
 
 ```bash
 git submodule update --init --recursive
@@ -125,16 +124,18 @@ Code: [`src/graphics/native_gpu`](src/graphics/native_gpu).
 
 How a frame gets to the GPU:
 
-1. A scan walks the packet headers of the title's command buffer and splits it into segments the GPU's
-   command processor runs as written and the cuts between them (an interrupt, a wait on a word the CPU
-   writes, a register table it cannot load as written).
-2. The segments are called where they are, in the title's memory. Only the cuts are written anew.
-3. When the GPU is done the title is woken, and the finished frame goes to the display.
+1. A scan walks the packet headers of the game's command buffer. It finds the segments the GPU's command
+   processor can run as written and the cuts between them: an interrupt, a wait on a word the CPU writes,
+   a register table it cannot load in that form.
+2. The segments run where they are, in the game's memory. Only the cuts are written anew.
+3. When the GPU is done, its interrupt wakes the game and the finished frame goes to the display.
+
+Read more:
 
 - [How it works](docs/how-it-works.md): what runs where, and what is different from an emulator
-- [Streamed DCBs](docs/native-gpu-streamed-dcbs.md): the GPU starts while the scan goes on
+- [Streamed DCBs](docs/native-gpu-streamed-dcbs.md): how the GPU starts on a buffer before its scan ends
 - [Debugging GPU hangs](docs/native-gpu-hang-debugging.md)
-- [PS5 legacy GCN mode](docs/ps5-legacy-gcn-mode.md)
+- [PS5 legacy GCN mode](docs/ps5-legacy-gcn-mode.md): how the PS5 runs PS4 games
 - [`tools/bc250-native-probe`](tools/bc250-native-probe/README.md): hardware probes
 - [`tools/bc250-frame-diff`](tools/bc250-frame-diff/README.md): native and Vulkan frames compared
 
